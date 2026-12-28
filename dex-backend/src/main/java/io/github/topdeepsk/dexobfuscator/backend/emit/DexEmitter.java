@@ -4,6 +4,7 @@ import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef;
 import io.github.topdeepsk.dexobfuscator.core.config.ObfuscationConfig;
+import io.github.topdeepsk.dexobfuscator.core.util.ChineseLogger;
 import io.github.topdeepsk.dexobfuscator.ir.model.ApplicationIR;
 import io.github.topdeepsk.dexobfuscator.ir.model.ClassIR;
 import io.github.topdeepsk.dexobfuscator.ir.model.MethodIR;
@@ -15,6 +16,8 @@ import java.util.List;
  * 应用级 DEX 发射器，将 ApplicationIR 完整转换为 dexlib2 ClassDef 集合。
  */
 public final class DexEmitter {
+
+    private static final ChineseLogger LOG = ChineseLogger.of(DexEmitter.class);
 
     private DexEmitter() {
     }
@@ -48,7 +51,16 @@ public final class DexEmitter {
             }
             List<Method> emittedMethods = new ArrayList<>(classIR.getMethods().size());
             for (MethodIR methodIR : classIR.getMethods()) {
-                emittedMethods.add(MethodEmitter.emit(methodIR, mode, preserveDebug));
+                try {
+                    emittedMethods.add(MethodEmitter.emit(methodIR, mode, preserveDebug));
+                } catch (RuntimeException ex) {
+                    if (anyModified && methodIR.getRawMethod() != null) {
+                        LOG.warn("方法 {} 发射超限已安全回退原始字节码：{}", methodIR.getSignature(), ex.getMessage());
+                        emittedMethods.add(methodIR.getRawMethod());
+                    } else {
+                        throw ex;
+                    }
+                }
             }
             ImmutableClassDef classDef = new ImmutableClassDef(
                     classIR.getType(),
