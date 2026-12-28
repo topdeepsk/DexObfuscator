@@ -615,14 +615,19 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             List<InstructionIR> instrs = b.getInstructions();
             if (instrs.isEmpty()) {
                 Integer ft = fallThroughMap.get(b.getId());
-                if (ft != null && blockToState.containsKey(ft)) {
-                    emitFullStateTransition(
-                            instrs, stateReg, outerReg, keyReg, hubField,
-                            curState, blockToState.get(ft),
-                            curOuter, nestedDispatch ? blockToOuterState.get(ft) : 0,
-                            dynamicStateUpdate, rng
-                    );
-                    instrs.add(InstructionIR.gotoBlock(dispatcher.getId()));
+                if (ft != null) {
+                    if (blockToState.containsKey(ft)) {
+                        emitFullStateTransition(
+                                instrs, stateReg, outerReg, keyReg, hubField,
+                                curState, blockToState.get(ft),
+                                curOuter, nestedDispatch ? blockToOuterState.get(ft) : 0,
+                                dynamicStateUpdate, rng
+                        );
+                        instrs.add(InstructionIR.gotoBlock(dispatcher.getId()));
+                    } else {
+                        // 目标块位于状态机外（如无 move-exception 的 catchHandler 块），必须显式 goto 防止乱序后错误直落
+                        instrs.add(InstructionIR.gotoBlock(ft));
+                    }
                 }
                 continue;
             }
@@ -648,7 +653,7 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 Integer trueState = blockToState.get(trueTargetId);
                 Integer falseState = falseTargetId == null ? null : blockToState.get(falseTargetId);
 
-                if (trueState != null && falseState != null) {
+                if (trueState != null) {
                     // 创建 true 桥接块：动态更新双状态 -> trueTarget; goto dispatcher
                     BasicBlock trueBridge = method.createBasicBlock();
                     emitFullStateTransition(
@@ -659,31 +664,41 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                     );
                     trueBridge.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
                     extraBridgeBlocks.add(trueBridge);
-
-                    // 修改条件分支指向 trueBridge；fall-through 路径动态更新 falseState 并跳回 dispatcher
                     last.setBranchTargetBlockId(trueBridge.getId());
+                }
+                if (falseTargetId != null) {
                     BasicBlock falseBridge = method.createBasicBlock();
-                    emitFullStateTransition(
-                            falseBridge.getInstructions(), stateReg, outerReg, keyReg, hubField,
-                            curState, falseState,
-                            curOuter, nestedDispatch ? blockToOuterState.get(falseTargetId) : 0,
-                            dynamicStateUpdate, rng
-                    );
-                    falseBridge.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+                    if (falseState != null) {
+                        emitFullStateTransition(
+                                falseBridge.getInstructions(), stateReg, outerReg, keyReg, hubField,
+                                curState, falseState,
+                                curOuter, nestedDispatch ? blockToOuterState.get(falseTargetId) : 0,
+                                dynamicStateUpdate, rng
+                        );
+                        falseBridge.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+                    } else {
+                        // 直落目标位于状态机外（如 catchHandler 块），显式 goto 保持控制流等价
+                        falseBridge.addInstruction(InstructionIR.gotoBlock(falseTargetId));
+                    }
                     extraBridgeBlocks.add(falseBridge);
                     // 用局部映射记录该块的必邻 fall-through 桥接块
                     fallThroughBridgeMap.put(b.getId(), falseBridge);
                 }
             } else if (!last.getOpcodeInfo().getEffect().isTerminator()) {
                 Integer ft = fallThroughMap.get(b.getId());
-                if (ft != null && blockToState.containsKey(ft)) {
-                    emitFullStateTransition(
-                            instrs, stateReg, outerReg, keyReg, hubField,
-                            curState, blockToState.get(ft),
-                            curOuter, nestedDispatch ? blockToOuterState.get(ft) : 0,
-                            dynamicStateUpdate, rng
-                    );
-                    instrs.add(InstructionIR.gotoBlock(dispatcher.getId()));
+                if (ft != null) {
+                    if (blockToState.containsKey(ft)) {
+                        emitFullStateTransition(
+                                instrs, stateReg, outerReg, keyReg, hubField,
+                                curState, blockToState.get(ft),
+                                curOuter, nestedDispatch ? blockToOuterState.get(ft) : 0,
+                                dynamicStateUpdate, rng
+                        );
+                        instrs.add(InstructionIR.gotoBlock(dispatcher.getId()));
+                    } else {
+                        // 直落目标为状态机外的 catchHandler 块（如 Kotlin WhenMappings 空 catch），必须显式 goto 防止乱序后直落进无关块死循环
+                        instrs.add(InstructionIR.gotoBlock(ft));
+                    }
                 }
             }
         }
