@@ -65,8 +65,8 @@ public final class ControlFlowFlatteningPass implements MethodPass {
         ObfuscationConfig.PassOption opt = context.getConfig().getPasses().getControlFlowFlattening();
         DeterministicRandom rng = context.deriveRandom(PASS_NAME, method.getSignature());
 
-        // 构造方法含未初始化 this 语义，且含 try-catch 或已有 switch 的方法跳过平坦化以防破坏精确异常范围
-        if (method.isConstructor() || !method.getTryRegions().isEmpty()) {
+        // 构造方法含未初始化 this 语义，跳过平坦化；含 try-catch 的方法保留 catchHandler 块不动，其余普通块正常平坦化
+        if (method.isConstructor()) {
             return PassResult.unchanged();
         }
         if (method.getBasicBlocks().size() < 2 || !rng.chance(opt.getProbability())) {
@@ -122,20 +122,36 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             }
         }
 
-        List<BasicBlock> originalBlocks = new ArrayList<>();
-        for (BasicBlock b : method.getBasicBlocks()) {
-            if (b != paramCopyBlock) {
-                originalBlocks.add(b);
+        // 收集所有 CatchHandler 目标块 ID（连同 isCatchHandler() 标记一起保留在状态机之外，确保 move-exception 绝对合法）
+        Set<Integer> catchBlockIds = new HashSet<>();
+        for (io.github.topdeepsk.dexobfuscator.ir.model.TryRegion tr : method.getTryRegions()) {
+            for (io.github.topdeepsk.dexobfuscator.ir.model.CatchHandler ch : tr.getHandlers()) {
+                catchBlockIds.add(ch.getHandlerBlockId());
             }
         }
-        if (originalBlocks.size() < 2) {
+
+        List<BasicBlock> allOrder = new ArrayList<>();
+        List<BasicBlock> originalBlocks = new ArrayList<>();
+        List<BasicBlock> catchBlocks = new ArrayList<>();
+        for (BasicBlock b : method.getBasicBlocks()) {
+            if (b != paramCopyBlock) {
+                allOrder.add(b);
+                if (b.isCatchHandler() || catchBlockIds.contains(b.getId())) {
+                    catchBlocks.add(b);
+                } else {
+                    originalBlocks.add(b);
+                }
+            }
+        }
+        if (originalBlocks.size() < 2 || allOrder.isEmpty()
+                || catchBlocks.contains(allOrder.get(0))) {
             return PassResult.unchanged();
         }
 
-        // 记录原始 fall-through 关系（物理顺序下一块）
+        // 基于完整原始物理顺序记录 fall-through 关系（包括普通块 -> catchBlock 的边界）
         Map<Integer, Integer> fallThroughMap = new HashMap<>();
-        for (int i = 0; i < originalBlocks.size() - 1; i++) {
-            fallThroughMap.put(originalBlocks.get(i).getId(), originalBlocks.get(i + 1).getId());
+        for (int i = 0; i < allOrder.size() - 1; i++) {
+            fallThroughMap.put(allOrder.get(i).getId(), allOrder.get(i + 1).getId());
         }
 
         BasicBlock entryBlock = originalBlocks.get(0);
@@ -214,6 +230,44 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 TypeState st = blockInEnv.get(r);
                 if (st == null || st.getKind() == TypeState.Kind.UNKNOWN || st.getKind() == TypeState.Kind.CONFLICT) {
                     return PassResult.unchanged(); // 活跃寄存器类型不明确，放弃平坦化以防 ART 报错
+                }
+                if (st.getKind() == TypeState.Kind.LONG_HI || st.getKind() == TypeState.Kind.DOUBLE_HI) {
+                    continue;
+                }
+                TypeState existing = regsNeedingInit.get(r);
+                if (existing == null) {
+                    regsNeedingInit.put(r, st);
+                } else {
+                    TypeState merged = mergeStrictForDispatcher(existing, st);
+                    if (merged == null) {
+                        return PassResult.unchanged();
+                    }
+                    regsNeedingInit.put(r, merged);
+                }
+            }
+        }
+
+        // 同步校验所有 catchHandler 块入口活跃寄存器类型兼容性（避开 move-exception 目标槽），确保异常边类型合流合法
+        for (BasicBlock cb : catchBlocks) {
+            BitSet liveIn = liveness.getBlockLiveIn(cb.getId());
+            TypeEnvironment blockInEnv = typeRes.getBlockIn(cb.getId());
+            if (liveIn == null || blockInEnv == null) {
+                continue;
+            }
+            int moveExcReg = -1;
+            if (!cb.getInstructions().isEmpty()
+                    && cb.getInstructions().get(0).getOpcode() == Opcode.MOVE_EXCEPTION
+                    && !cb.getInstructions().get(0).getRegisters().isEmpty()) {
+                moveExcReg = cb.getInstructions().get(0).getRegisters().get(0);
+            }
+            for (int r = liveIn.nextSetBit(0); r >= 0; r = liveIn.nextSetBit(r + 1)) {
+                if (r == moveExcReg || method.isParameterRegister(r)) {
+                    continue;
+                }
+                TypeState st = blockInEnv.get(r);
+                if (st == null || st.getKind() == TypeState.Kind.UNKNOWN || st.getKind() == TypeState.Kind.CONFLICT
+                        || st.isUninitialized()) {
+                    return PassResult.unchanged();
                 }
                 if (st.getKind() == TypeState.Kind.LONG_HI || st.getKind() == TypeState.Kind.DOUBLE_HI) {
                     continue;
@@ -581,6 +635,13 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             if (!placed.contains(extra)) {
                 finalLayout.add(extra);
                 placed.add(extra);
+            }
+        }
+        // 保留未进入状态机的 catchHandler 块在布局末尾，原 TryRegion 受保护块 ID 映射保持完整
+        for (BasicBlock cb : catchBlocks) {
+            if (!placed.contains(cb)) {
+                finalLayout.add(cb);
+                placed.add(cb);
             }
         }
 

@@ -94,7 +94,23 @@ public final class ExceptionControlFlowPass implements MethodPass {
             if (injected >= maxInjections) {
                 break;
             }
-            if (block.isCatchHandler() || existingTryBlocks.contains(block.getId())) {
+            if (block.isCatchHandler()) {
+                continue;
+            }
+            // 收集原块所属的外层 TryRegion（跳过已被 ControlFlowSignal 精准包裹的块，避免无意义嵌套）
+            List<TryRegion> outerRegions = new ArrayList<>();
+            boolean insideSignalTry = false;
+            for (TryRegion tr : method.getTryRegions()) {
+                if (tr.getProtectedBlockIds().contains(block.getId())) {
+                    if (tr.getHandlers().size() == 1
+                            && excType.equals(tr.getHandlers().get(0).getExceptionType())) {
+                        insideSignalTry = true;
+                        break;
+                    }
+                    outerRegions.add(tr);
+                }
+            }
+            if (insideSignalTry) {
                 continue;
             }
             int depth = loops.getLoopDepth(block.getId());
@@ -124,10 +140,15 @@ public final class ExceptionControlFlowPass implements MethodPass {
                     catchBlock.getInstructions().addAll(suffix);
 
                     instrs.add(InstructionIR.gotoBlock(throwBlock.getId()));
+                    // throwBlock 仅归属最内层 ControlFlowSignal 的精准 TryRegion（绝不加入外层 catch (Exception)）
                     method.getTryRegions().add(new TryRegion(
                             Set.of(throwBlock.getId()),
                             List.of(new CatchHandler(excType, catchBlock.getId()))
                     ));
+                    // catchBlock 继承原块所属的外层 TryRegion，确保后缀中的业务异常仍被外层捕获
+                    for (TryRegion outer : outerRegions) {
+                        outer.getProtectedBlockIds().add(catchBlock.getId());
+                    }
                     cffEdgeInjected++;
                     injected++;
                     continue;
@@ -175,12 +196,16 @@ public final class ExceptionControlFlowPass implements MethodPass {
             // throwBlock 以 throw 终结指令收尾，留在末尾绝不发生越界直落。
             insertBlockAfter(method, block, catchBlock);
 
-            // 注册精准单块 TryRegion，仅捕获合成无栈异常类型
+            // 注册精准单块 TryRegion，仅捕获合成无栈异常类型（throwBlock 不进入外层 TryRegion，绝不被外层误捕获）
             TryRegion tryRegion = new TryRegion(
                     Set.of(throwBlock.getId()),
                     List.of(new CatchHandler(excType, catchBlock.getId()))
             );
             method.getTryRegions().add(tryRegion);
+            // catchBlock 继承原块所属的外层 TryRegion，确保后缀里的业务异常照常被外层 catch 捕获
+            for (TryRegion outer : outerRegions) {
+                outer.getProtectedBlockIds().add(catchBlock.getId());
+            }
 
             injected++;
         }

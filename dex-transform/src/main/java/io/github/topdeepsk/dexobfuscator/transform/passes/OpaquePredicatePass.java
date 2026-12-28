@@ -77,7 +77,7 @@ public final class OpaquePredicatePass implements MethodPass {
             if (injected >= maxInjections) {
                 break;
             }
-            if (block.isCatchHandler() || tryBlocks.contains(block.getId())) {
+            if (block.isCatchHandler()) {
                 continue;
             }
             if (loops.getLoopDepth(block.getId()) > maxDepth) {
@@ -106,6 +106,16 @@ public final class OpaquePredicatePass implements MethodPass {
             List<InstructionIR> tail = new ArrayList<>(instrs.subList(splitIdx, instrs.size()));
             instrs.subList(splitIdx, instrs.size()).clear();
             realCont.getInstructions().addAll(tail);
+
+            // 若原块处于 TryRegion 内，将 realCont 同步登记到原 TryRegion 保护集合，保证异常语义 100% 等价
+            if (tryBlocks.contains(block.getId())) {
+                for (TryRegion tr : method.getTryRegions()) {
+                    if (tr.getProtectedBlockIds().contains(block.getId())) {
+                        tr.getProtectedBlockIds().add(realCont.getId());
+                    }
+                }
+                tryBlocks.add(realCont.getId());
+            }
 
             BasicBlock decoy = method.createBasicBlock();
             populateTypeSafeDecoy(method, decoy, realCont.getId(), stateField, sinkField, context, rng);
