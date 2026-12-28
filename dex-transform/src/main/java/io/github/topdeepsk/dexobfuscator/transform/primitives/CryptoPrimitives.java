@@ -64,6 +64,80 @@ public final class CryptoPrimitives {
     }
 
     /**
+     * StringVault 多变体流密码加密（输出 16 位 short[] 存入 fill-array-data 密文池，彻底消除 const-string）。
+     * 与 SyntheticInjector 中 4 套异构 Dalvik 解密方法（v0..v3）逐位严格等价。
+     *
+     * @param plain   明文字符串
+     * @param variant 流密码变体编号（0..3）
+     * @param key     32 位随机密钥
+     * @param salt    32 位附加盐值（变体 2/3 使用）
+     * @return 加密后的 UTF-16 short 数组
+     */
+    public static short[] encryptVaultChars(String plain, int variant, int key, int salt) {
+        int len = plain.length();
+        short[] out = new short[len];
+        int s = key;
+        int v = variant & 3;
+        for (int i = 0; i < len; i++) {
+            int ch = plain.charAt(i);
+            int enc;
+            switch (v) {
+                case 0 -> {
+                    s = s * 1664525 + 1013904223;
+                    enc = (ch ^ (s >>> 16) ^ (i * 37)) & 0xFFFF;
+                }
+                case 1 -> {
+                    s = s * 1103515245 + 12345;
+                    enc = ((ch ^ (s & 0xFFFF)) + (s >>> 15)) & 0xFFFF;
+                }
+                case 2 -> {
+                    s = (s ^ salt) * 214013 + 2531011;
+                    enc = (ch ^ ((s >>> 16) + i * 53)) & 0xFFFF;
+                }
+                default -> {
+                    s = (s + salt) * 69069 + 1;
+                    enc = ((ch + (s & 0xFF)) ^ (s >>> 16)) & 0xFFFF;
+                }
+            }
+            out[i] = (short) enc;
+        }
+        return out;
+    }
+
+    /**
+     * StringVault 多变体流密码解密（供单元测试与等价性校验使用，语义与 Dalvik 字节码完全一致）。
+     */
+    public static String decryptVaultChars(short[] pool, int off, int len, int variant, int key, int salt) {
+        char[] chars = new char[len];
+        int s = key;
+        int v = variant & 3;
+        for (int i = 0; i < len; i++) {
+            int raw = pool[off + i];
+            int dec;
+            switch (v) {
+                case 0 -> {
+                    s = s * 1664525 + 1013904223;
+                    dec = (raw ^ (s >>> 16) ^ (i * 37)) & 0xFFFF;
+                }
+                case 1 -> {
+                    s = s * 1103515245 + 12345;
+                    dec = ((raw - (s >>> 15)) ^ (s & 0xFFFF)) & 0xFFFF;
+                }
+                case 2 -> {
+                    s = (s ^ salt) * 214013 + 2531011;
+                    dec = (raw ^ ((s >>> 16) + i * 53)) & 0xFFFF;
+                }
+                default -> {
+                    s = (s + salt) * 69069 + 1;
+                    dec = ((raw ^ (s >>> 16)) - (s & 0xFF)) & 0xFFFF;
+                }
+            }
+            chars[i] = (char) dec;
+        }
+        return new String(chars);
+    }
+
+    /**
      * 字节数组解密，还原 encryptBytes 加密的数据。
      *
      * @param encrypted 密文字节数组

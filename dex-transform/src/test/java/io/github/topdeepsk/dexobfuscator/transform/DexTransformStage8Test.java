@@ -98,6 +98,18 @@ class DexTransformStage8Test {
 
         byte[] raw = {0, 1, -1, 127, -128, 42, 99};
         assertArrayEquals(raw, CryptoPrimitives.decryptBytes(CryptoPrimitives.encryptBytes(raw, 0x2468ACE1), 0x2468ACE1));
+
+        // 校验 StringVault 全部 4 套异构流密码（含 ASCII、简体中文、Emoji 代理项与单字符边界）
+        String[] vaultSamples = {"a", "av01", "H.265 / HEVC", "DexObfuscator 简体中文密文池 🚀🔥", "\u0000\uFFFFtest"};
+        for (int variant = 0; variant < 4; variant++) {
+            for (String s : vaultSamples) {
+                int k = 0x5A3C96E1 ^ (variant * 0x1020304);
+                int salt = 0x7F4A7C15 + variant * 997;
+                short[] encChars = CryptoPrimitives.encryptVaultChars(s, variant, k, salt);
+                assertEquals(s, CryptoPrimitives.decryptVaultChars(encChars, 0, encChars.length, variant, k, salt),
+                        "StringVault 流密码变体 v" + variant + " 加解密必须逐字符无损等价");
+            }
+        }
     }
 
     @Test

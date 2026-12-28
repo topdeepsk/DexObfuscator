@@ -87,7 +87,7 @@ public final class DataFlowObfuscationPass implements MethodPass {
                 InstructionIR instr = instrs.get(i);
                 Opcode op = instr.getOpcode();
 
-                // (a) 字符串加密：高强度模式下优先路由至跨类状态决策树 StringRouter，超限时回退至直连 StringDecryptor
+                // (a) 字符串加密：高强度模式下优先路由至 StringRouter（内部亦走 StringVault），其余全部直连 StringVault（零 const-string）
                 if ((op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO)
                         && instr.getReference() instanceof StringReference sr
                         && !sr.getString().isEmpty()
@@ -106,19 +106,41 @@ public final class DataFlowObfuscationPass implements MethodPass {
                         call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, dstReg, -1));
                         rewritten.add(call);
                     } else {
-                        int key = rng.nextInt();
-                        String encrypted = CryptoPrimitives.encryptString(sr.getString(), key);
-                        int rEnc = methodIR.allocateVirtualRegister(false);
-                        int rKey = methodIR.allocateVirtualRegister(false);
-                        MethodReference decryptRef = context.getSyntheticInjector().ensureStringDecryptor();
+                        SyntheticInjector.VaultCallPlan vaultPlan = cfg.getIntensity() >= 2
+                                ? context.getSyntheticInjector().registerVaultString(sr.getString(), rng)
+                                : null;
+                        if (vaultPlan != null) {
+                            int vState = methodIR.allocateVirtualRegister(false);
+                            for (SyntheticInjector.StateFieldSpec spec : vaultPlan.requiredWrites()) {
+                                rewritten.add(InstructionIR.constInt(vState, spec.trueValue()));
+                                rewritten.add(InstructionIR.withReference(Opcode.SPUT, spec.field(), vState));
+                            }
+                            int[] args = vaultPlan.argValues();
+                            int[] argRegs = new int[args.length];
+                            for (int k = 0; k < args.length; k++) {
+                                argRegs[k] = methodIR.allocateVirtualRegister(false);
+                                rewritten.add(InstructionIR.constInt(argRegs[k], args[k]));
+                            }
+                            InstructionIR call = InstructionIR.withReference(
+                                    Opcode.INVOKE_STATIC, vaultPlan.method(), argRegs
+                            );
+                            call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, dstReg, -1));
+                            rewritten.add(call);
+                        } else {
+                            int key = rng.nextInt();
+                            String encrypted = CryptoPrimitives.encryptString(sr.getString(), key);
+                            int rEnc = methodIR.allocateVirtualRegister(false);
+                            int rKey = methodIR.allocateVirtualRegister(false);
+                            MethodReference decryptRef = context.getSyntheticInjector().ensureStringDecryptor();
 
-                        rewritten.add(InstructionIR.withReference(
-                                Opcode.CONST_STRING, new ImmutableStringReference(encrypted), rEnc
-                        ));
-                        rewritten.add(InstructionIR.constInt(rKey, key));
-                        InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, decryptRef, rEnc, rKey);
-                        call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, dstReg, -1));
-                        rewritten.add(call);
+                            rewritten.add(InstructionIR.withReference(
+                                    Opcode.CONST_STRING, new ImmutableStringReference(encrypted), rEnc
+                            ));
+                            rewritten.add(InstructionIR.constInt(rKey, key));
+                            InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, decryptRef, rEnc, rKey);
+                            call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, dstReg, -1));
+                            rewritten.add(call);
+                        }
                     }
                     transformed++;
                     continue;

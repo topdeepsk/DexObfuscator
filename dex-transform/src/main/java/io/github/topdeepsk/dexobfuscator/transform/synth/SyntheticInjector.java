@@ -20,6 +20,7 @@ import io.github.topdeepsk.dexobfuscator.core.config.ObfuscationConfig;
 import io.github.topdeepsk.dexobfuscator.core.random.DeterministicRandom;
 import io.github.topdeepsk.dexobfuscator.core.util.DexTypeUtils;
 import io.github.topdeepsk.dexobfuscator.ir.model.ApplicationIR;
+import io.github.topdeepsk.dexobfuscator.ir.model.ArrayPayloadData;
 import io.github.topdeepsk.dexobfuscator.ir.model.BasicBlock;
 import io.github.topdeepsk.dexobfuscator.ir.model.ClassIR;
 import io.github.topdeepsk.dexobfuscator.ir.model.FusedInvoke;
@@ -65,13 +66,51 @@ public final class SyntheticInjector {
     private final Map<String, IndirectCallPlan> indirectStringCache = new LinkedHashMap<>();
     private final List<ClassIR> constRouterClasses = new ArrayList<>();
     private final List<ClassIR> stringRouterClasses = new ArrayList<>();
+    private final List<VaultShard> vaultShards = new ArrayList<>();
+    private final Map<String, VaultEntry> vaultStringCache = new LinkedHashMap<>();
     private static final int STATE_FIELD_COUNT = 24;
     private static final int MAX_INDIRECT_INT_METHODS = 1024;
     private static final int MAX_INDIRECT_STRING_METHODS = 1024;
     private static final int MAX_METHODS_PER_ROUTER_CLASS = 256;
+    private static final int MAX_VAULT_SHARD_CHARS = 16000;
     private MethodReference reflectionProxyMethod;
     private MethodReference bootstrapMethodRef;
     private int callSiteCounter = 0;
+
+    /**
+     * StringVault 跨类密文池调用方案：
+     * 调用前先写入 requiredWrites 中的 StateHub 真值字段，再传入全整型参数 argValues 调用 method，彻底消除 const-string。
+     */
+    public record VaultCallPlan(MethodReference method, List<StateFieldSpec> requiredWrites, int[] argValues) {
+    }
+
+    private record VaultMethodSpec(
+            int variant,
+            MethodReference method,
+            StateFieldSpec offField,
+            StateFieldSpec lenField,
+            StateFieldSpec keyField
+    ) {
+    }
+
+    private record VaultEntry(VaultShard shard, int variant, int off, int len, int key, int salt) {
+    }
+
+    private static final class VaultShard {
+        final ClassIR cls;
+        final FieldReference dataField;
+        final List<Number> elements = new ArrayList<>();
+        final InstructionIR sizeConstInstr;
+        final InstructionIR fillArrayInstr;
+        final List<VaultMethodSpec> variants = new ArrayList<>();
+
+        VaultShard(ClassIR cls, FieldReference dataField, InstructionIR sizeConstInstr, InstructionIR fillArrayInstr) {
+            this.cls = cls;
+            this.dataField = dataField;
+            this.sizeConstInstr = sizeConstInstr;
+            this.fillArrayInstr = fillArrayInstr;
+        }
+    }
 
     /**
      * 跨类状态路由字段规格：
@@ -749,7 +788,7 @@ public final class SyntheticInjector {
         MethodIR m = new MethodIR(
                 routerCls.getType(), methodName, List.of(), List.of(), "Ljava/lang/String;",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
-                Set.of(), null, 3, 0
+                Set.of(), null, 6, 0
         );
 
         BasicBlock bbCheckA = m.createBasicBlock();
@@ -917,6 +956,24 @@ public final class SyntheticInjector {
     }
 
     private void emitDecryptStringReturn(BasicBlock bb, MethodReference decryptRef, String plain, DeterministicRandom rng) {
+        VaultCallPlan vp = registerVaultString(plain, rng);
+        if (vp != null) {
+            for (StateFieldSpec spec : vp.requiredWrites()) {
+                bb.addInstruction(InstructionIR.constInt(0, spec.trueValue()));
+                bb.addInstruction(InstructionIR.withReference(Opcode.SPUT, spec.field(), 0));
+            }
+            int[] args = vp.argValues();
+            int[] argRegs = new int[args.length];
+            for (int k = 0; k < args.length; k++) {
+                bb.addInstruction(InstructionIR.constInt(k, args[k]));
+                argRegs[k] = k;
+            }
+            InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, vp.method(), argRegs);
+            call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, 5, -1));
+            bb.addInstruction(call);
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, 5));
+            return;
+        }
         int key = rng.nextInt();
         String enc = CryptoPrimitives.encryptString(plain, key);
         bb.addInstruction(InstructionIR.withReference(Opcode.CONST_STRING, new ImmutableStringReference(enc), 0));
@@ -925,6 +982,291 @@ public final class SyntheticInjector {
         call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, 2, -1));
         bb.addInstruction(call);
         bb.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, 2));
+    }
+
+    /**
+     * 将明文字符串加密写入全局分片 StringVault 密文短整型数组池，返回全整型参数 + StateHub 强耦合调用方案。
+     * DEX 字符串池中不留任何密文 const-string，且脱离调用点单独模拟执行会因 StateHub 假值输出乱码。
+     */
+    public VaultCallPlan registerVaultString(String plainString, DeterministicRandom rng) {
+        if (plainString == null || plainString.isEmpty() || plainString.length() > 4096) {
+            return null;
+        }
+        VaultEntry entry = vaultStringCache.get(plainString);
+        if (entry == null) {
+            VaultShard shard = getOrCreateVaultShard(plainString.length(), rng);
+            int variant = rng.nextInt(4);
+            int key = rng.nextInt();
+            int salt = rng.nextInt();
+            int off = shard.elements.size();
+            short[] enc = CryptoPrimitives.encryptVaultChars(plainString, variant, key, salt);
+            for (short s : enc) {
+                shard.elements.add(s);
+            }
+            // 在相邻字符串间混入 1~3 个随机诱饵短整型，打乱密文边界
+            int pad = 1 + rng.nextInt(3);
+            for (int p = 0; p < pad; p++) {
+                shard.elements.add((short) rng.nextInt());
+            }
+            entry = new VaultEntry(shard, variant, off, plainString.length(), key, salt);
+            vaultStringCache.put(plainString, entry);
+        }
+
+        VaultMethodSpec spec = entry.shard.variants.get(entry.variant);
+        int encOff = entry.off ^ spec.offField.trueValue();
+        int encLen = entry.len ^ spec.lenField.trueValue();
+        int encKey = entry.key ^ spec.keyField.trueValue();
+        int[] argValues = switch (entry.variant) {
+            case 0 -> new int[]{encOff, encLen, encKey};
+            case 1 -> new int[]{encKey, encOff, encLen};
+            case 2 -> new int[]{encLen, encKey, encOff, entry.salt};
+            default -> new int[]{entry.salt, encOff, encKey, encLen};
+        };
+        return new VaultCallPlan(
+                spec.method,
+                List.of(spec.offField, spec.lenField, spec.keyField),
+                argValues
+        );
+    }
+
+    /**
+     * 在全部混淆 Pass 结束后统一回填各 StringVault 分片类的 <clinit> 数组长度与 fill-array-data 负载。
+     */
+    public void finalizeSyntheticPayloads() {
+        for (VaultShard shard : vaultShards) {
+            // 末尾追加 16 个随机诱饵短整型
+            for (int p = 0; p < 16; p++) {
+                shard.elements.add((short) random.nextInt());
+            }
+            shard.sizeConstInstr.setNarrowLiteral(shard.elements.size());
+            shard.fillArrayInstr.setArrayPayload(new ArrayPayloadData(2, shard.elements));
+        }
+    }
+
+    private VaultShard getOrCreateVaultShard(int neededChars, DeterministicRandom rng) {
+        if (!vaultShards.isEmpty()) {
+            VaultShard last = vaultShards.get(vaultShards.size() - 1);
+            if (last.elements.size() + neededChars + 32 <= MAX_VAULT_SHARD_CHARS) {
+                return last;
+            }
+        }
+        int shardIdx = vaultShards.size();
+        String classType = SYNTH_PACKAGE + "StringVault" + shardIdx + ";";
+        ClassIR cls = findOrCreateSyntheticClass(classType, "Ljava/lang/Object;");
+
+        cls.getFields().add(new ImmutableField(
+                classType, "DATA", "[S",
+                AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue() | AccessFlags.FINAL.getValue(),
+                null, Set.of(), Set.of()
+        ));
+        FieldReference dataField = new ImmutableFieldReference(classType, "DATA", "[S");
+
+        // <clinit>()V: short[] v1 = new short[N]; fill-array-data v1; DATA = v1;
+        MethodIR clinit = new MethodIR(
+                classType, "<clinit>", List.of(), List.of(), "V",
+                AccessFlags.STATIC.getValue() | AccessFlags.CONSTRUCTOR.getValue(),
+                Set.of(), null, 2, 0
+        );
+        BasicBlock bb = clinit.createBasicBlock();
+        bb.setEntry(true);
+        InstructionIR sizeConst = InstructionIR.constInt(0, 64);
+        InstructionIR newArr = InstructionIR.withReference(Opcode.NEW_ARRAY, new ImmutableTypeReference("[S"), 1, 0);
+        InstructionIR fillArr = InstructionIR.simple(Opcode.FILL_ARRAY_DATA, 1);
+        bb.addInstruction(sizeConst);
+        bb.addInstruction(newArr);
+        bb.addInstruction(fillArr);
+        bb.addInstruction(InstructionIR.withReference(Opcode.SPUT_OBJECT, dataField, 1));
+        bb.addInstruction(InstructionIR.simple(Opcode.RETURN_VOID));
+        cls.getMethods().add(clinit);
+
+        VaultShard shard = new VaultShard(cls, dataField, sizeConst, fillArr);
+        // 头部填充 64 个随机诱饵短整型，确保所有真实偏移均非 0
+        for (int i = 0; i < 64; i++) {
+            shard.elements.add((short) rng.nextInt());
+        }
+        // 为该分片生成 4 套异构流密码 + 不同参数排列的解密方法（a/b/c/d）
+        for (int v = 0; v < 4; v++) {
+            shard.variants.add(buildVaultDecryptMethod(cls, dataField, v, rng));
+        }
+        vaultShards.add(shard);
+        return shard;
+    }
+
+    private VaultMethodSpec buildVaultDecryptMethod(
+            ClassIR cls,
+            FieldReference dataField,
+            int variant,
+            DeterministicRandom rng
+    ) {
+        List<StateFieldSpec> fields = pickDistinctStateFields(3, rng);
+        StateFieldSpec fOff = fields.get(0);
+        StateFieldSpec fLen = fields.get(1);
+        StateFieldSpec fKey = fields.get(2);
+
+        String methodName = switch (variant) {
+            case 0 -> "a";
+            case 1 -> "b";
+            case 2 -> "c";
+            default -> "d";
+        };
+        List<String> paramTypes = (variant < 2)
+                ? List.of("I", "I", "I")
+                : List.of("I", "I", "I", "I");
+        int insSize = paramTypes.size();
+        // 局部寄存器 v0..v10（11 个槽位，均 < 16），参数紧随其后 v11..v13 或 v11..v14（亦均 < 16）
+        int localRegs = 11;
+        int totalRegs = localRegs + insSize;
+        MethodIR m = new MethodIR(
+                cls.getType(), methodName, paramTypes, List.of(), "Ljava/lang/String;",
+                AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
+                Set.of(), null, totalRegs, insSize
+        );
+
+        int p0 = localRegs;
+        int p1 = localRegs + 1;
+        int p2 = localRegs + 2;
+        int p3 = localRegs + 3;
+        int pOff = switch (variant) { case 0 -> p0; case 1 -> p1; case 2 -> p2; default -> p1; };
+        int pLen = switch (variant) { case 0 -> p1; case 1 -> p2; case 2 -> p0; default -> p3; };
+        int pKey = switch (variant) { case 0 -> p2; case 1 -> p0; case 2 -> p1; default -> p2; };
+        int pSalt = switch (variant) { case 2 -> p3; case 3 -> p0; default -> -1; };
+
+        int vData = 0;   // short[] DATA
+        int vTotal = 1;  // DATA.length
+        int vOff = 2;    // 解码后偏移
+        int vLen = 3;    // 解码后长度
+        int vKey = 4;    // 密钥流状态 s
+        int vOut = 5;    // char[] 输出缓冲区
+        int vIdx = 6;    // 循环下标 i
+        int vRaw = 7;    // DATA[vOff + vIdx]
+        int vT1 = 8;     // 临时寄存器 1
+        int vT2 = 9;     // 临时寄存器 2
+        int vT3 = 10;    // 临时寄存器 3
+
+        BasicBlock bbEntry = m.createBasicBlock();
+        bbEntry.setEntry(true);
+        BasicBlock bbClamp = m.createBasicBlock();
+        BasicBlock bbAlloc = m.createBasicBlock();
+        BasicBlock bbLoopCond = m.createBasicBlock();
+        BasicBlock bbLoopBody = m.createBasicBlock();
+        BasicBlock bbExit = m.createBasicBlock();
+
+        // bbEntry: 读取 DATA 与 StateHub，对偏移/长度做无异常安全归一化
+        bbEntry.addInstruction(InstructionIR.withReference(Opcode.SGET_OBJECT, dataField, vData));
+        bbEntry.addInstruction(InstructionIR.simple(Opcode.ARRAY_LENGTH, vTotal, vData));
+
+        bbEntry.addInstruction(InstructionIR.withReference(Opcode.SGET, fOff.field(), vT1));
+        bbEntry.addInstruction(InstructionIR.simple(Opcode.XOR_INT, vOff, pOff, vT1));
+        bbEntry.addInstruction(InstructionIR.constInt(vT2, 0x7FFFFFFF));
+        bbEntry.addInstruction(InstructionIR.simple(Opcode.AND_INT, vOff, vOff, vT2));
+        bbEntry.addInstruction(InstructionIR.simple(Opcode.REM_INT, vOff, vOff, vTotal));
+
+        bbEntry.addInstruction(InstructionIR.withReference(Opcode.SGET, fLen.field(), vT1));
+        bbEntry.addInstruction(InstructionIR.simple(Opcode.XOR_INT, vLen, pLen, vT1));
+        bbEntry.addInstruction(InstructionIR.constInt(vT2, 0x3FFF));
+        bbEntry.addInstruction(InstructionIR.simple(Opcode.AND_INT, vLen, vLen, vT2));
+
+        bbEntry.addInstruction(InstructionIR.simple(Opcode.SUB_INT, vT1, vTotal, vOff));
+        bbEntry.addInstruction(InstructionIR.branchIf(Opcode.IF_LE, bbAlloc.getId(), vLen, vT1));
+
+        // bbClamp: vLen = vT1 (total - off)
+        bbClamp.addInstruction(InstructionIR.simple(Opcode.MOVE, vLen, vT1));
+
+        // bbAlloc: 解码密钥流初值并分配 char[vLen]
+        bbAlloc.addInstruction(InstructionIR.withReference(Opcode.SGET, fKey.field(), vT1));
+        bbAlloc.addInstruction(InstructionIR.simple(Opcode.XOR_INT, vKey, pKey, vT1));
+        bbAlloc.addInstruction(InstructionIR.withReference(Opcode.NEW_ARRAY, new ImmutableTypeReference("[C"), vOut, vLen));
+        bbAlloc.addInstruction(InstructionIR.constInt(vIdx, 0));
+        bbAlloc.addInstruction(InstructionIR.gotoBlock(bbLoopCond.getId()));
+
+        // bbLoopCond: if (vIdx >= vLen) goto bbExit
+        bbLoopCond.addInstruction(InstructionIR.branchIf(Opcode.IF_GE, bbExit.getId(), vIdx, vLen));
+
+        // bbLoopBody: 读取 DATA[vOff + vIdx] 并执行对应变体流密码解密
+        bbLoopBody.addInstruction(InstructionIR.simple(Opcode.ADD_INT, vT1, vOff, vIdx));
+        bbLoopBody.addInstruction(InstructionIR.simple(Opcode.AGET_SHORT, vRaw, vData, vT1));
+
+        switch (variant) {
+            case 0 -> {
+                // s = s * 1664525 + 1013904223; dec = (raw ^ (s >>> 16) ^ (i * 37)) & 0xFFFF
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 1664525));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.MUL_INT, vKey, vKey, vT1));
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 1013904223));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.ADD_INT, vKey, vKey, vT1));
+
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 16));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.USHR_INT, vT2, vKey, vT1));
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 37));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.MUL_INT, vT3, vIdx, vT1));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.XOR_INT, vRaw, vRaw, vT2));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.XOR_INT, vRaw, vRaw, vT3));
+            }
+            case 1 -> {
+                // s = s * 1103515245 + 12345; dec = ((raw - (s >>> 15)) ^ (s & 0xFFFF)) & 0xFFFF
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 1103515245));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.MUL_INT, vKey, vKey, vT1));
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 12345));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.ADD_INT, vKey, vKey, vT1));
+
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 15));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.USHR_INT, vT2, vKey, vT1));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.SUB_INT, vRaw, vRaw, vT2));
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 0xFFFF));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.AND_INT, vT2, vKey, vT1));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.XOR_INT, vRaw, vRaw, vT2));
+            }
+            case 2 -> {
+                // s = (s ^ salt) * 214013 + 2531011; dec = (raw ^ ((s >>> 16) + i * 53)) & 0xFFFF
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.XOR_INT, vKey, vKey, pSalt));
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 214013));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.MUL_INT, vKey, vKey, vT1));
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 2531011));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.ADD_INT, vKey, vKey, vT1));
+
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 16));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.USHR_INT, vT2, vKey, vT1));
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 53));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.MUL_INT, vT3, vIdx, vT1));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.ADD_INT, vT2, vT2, vT3));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.XOR_INT, vRaw, vRaw, vT2));
+            }
+            default -> {
+                // s = (s + salt) * 69069 + 1; dec = ((raw ^ (s >>> 16)) - (s & 0xFF)) & 0xFFFF
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.ADD_INT, vKey, vKey, pSalt));
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 69069));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.MUL_INT, vKey, vKey, vT1));
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 1));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.ADD_INT, vKey, vKey, vT1));
+
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 16));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.USHR_INT, vT2, vKey, vT1));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.XOR_INT, vRaw, vRaw, vT2));
+                bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 0xFF));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.AND_INT, vT2, vKey, vT1));
+                bbLoopBody.addInstruction(InstructionIR.simple(Opcode.SUB_INT, vRaw, vRaw, vT2));
+            }
+        }
+
+        bbLoopBody.addInstruction(InstructionIR.simple(Opcode.INT_TO_CHAR, vRaw, vRaw));
+        bbLoopBody.addInstruction(InstructionIR.simple(Opcode.APUT_CHAR, vRaw, vOut, vIdx));
+        bbLoopBody.addInstruction(InstructionIR.constInt(vT1, 1));
+        bbLoopBody.addInstruction(InstructionIR.simple(Opcode.ADD_INT, vIdx, vIdx, vT1));
+        bbLoopBody.addInstruction(InstructionIR.gotoBlock(bbLoopCond.getId()));
+
+        // bbExit: return new String(vOut)
+        bbExit.addInstruction(InstructionIR.withReference(
+                Opcode.NEW_INSTANCE, new ImmutableTypeReference("Ljava/lang/String;"), vRaw
+        ));
+        bbExit.addInstruction(InstructionIR.withReference(
+                Opcode.INVOKE_DIRECT,
+                new ImmutableMethodReference("Ljava/lang/String;", "<init>", List.of("[C"), "V"),
+                vRaw, vOut
+        ));
+        bbExit.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, vRaw));
+
+        cls.getMethods().add(m);
+        MethodReference ref = new ImmutableMethodReference(cls.getType(), methodName, paramTypes, "Ljava/lang/String;");
+        return new VaultMethodSpec(variant, ref, fOff, fLen, fKey);
     }
 
     private void emitDecoyStringReturn(

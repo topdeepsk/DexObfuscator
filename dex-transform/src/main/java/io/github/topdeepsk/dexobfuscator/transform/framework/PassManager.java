@@ -86,6 +86,7 @@ public final class PassManager {
             allStats.add(stats);
             context.getAnalysisManager().clearMethodCaches();
         }
+        context.getSyntheticInjector().finalizeSyntheticPayloads();
         return allStats;
     }
 
