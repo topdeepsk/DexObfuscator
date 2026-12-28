@@ -450,7 +450,6 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             }
             prologue.addInstruction(InstructionIR.constInt(outerReg, blockToOuterState.get(entryBlock.getId())));
             prologue.addInstruction(InstructionIR.constInt(stateReg, blockToState.get(entryBlock.getId())));
-            prologue.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
 
             FieldReference stateField = context.getSyntheticInjector().ensureOpaqueStateField();
             FieldReference sinkField = context.getSyntheticInjector().ensureOpaqueSinkField();
@@ -533,9 +532,37 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             outerSwitch.getSwitchCases().addAll(outerCases);
             dispatcher.addInstruction(outerSwitch);
             fallback.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+
+            // V8 反反编译：序言末尾注入恒假不透明谓词侧门边 ((S0 * (S0 + 1)) & 1 != 0) 指向首个子分发器，
+            // 使双层状态机 SCC 具有 2 个外部入口（不可约控制流图 Irreducible CFG），运行时 100% 直落至 dispatcher
+            if (!extraDispatcherBlocks.isEmpty()) {
+                int opTmp = method.allocateVirtualRegister(false);
+                int opOne = method.allocateVirtualRegister(false);
+                prologue.addInstruction(InstructionIR.withReference(Opcode.SGET, stateField, keyReg));
+                prologue.addInstruction(InstructionIR.constInt(opOne, 1));
+                prologue.addInstruction(InstructionIR.simple(Opcode.ADD_INT, opTmp, keyReg, opOne));
+                prologue.addInstruction(InstructionIR.simple(Opcode.MUL_INT, keyReg, keyReg, opTmp));
+                prologue.addInstruction(InstructionIR.simple(Opcode.AND_INT, keyReg, keyReg, opOne));
+                prologue.addInstruction(InstructionIR.branchIf(Opcode.IF_NEZ, extraDispatcherBlocks.get(0).getId(), keyReg));
+            } else {
+                prologue.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+            }
         } else {
             prologue.addInstruction(InstructionIR.constInt(stateReg, blockToState.get(entryBlock.getId())));
-            prologue.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+            // V8 反反编译：单层模式高强度下同样注入不可约侧门边，指向 originalBlocks.get(1)（恒假直落至 dispatcher）
+            if (intensity >= 2 && originalBlocks.size() >= 2) {
+                FieldReference sideStateField = context.getSyntheticInjector().ensureOpaqueStateField();
+                int opTmp = method.allocateVirtualRegister(false);
+                int opOne = method.allocateVirtualRegister(false);
+                prologue.addInstruction(InstructionIR.withReference(Opcode.SGET, sideStateField, keyReg));
+                prologue.addInstruction(InstructionIR.constInt(opOne, 1));
+                prologue.addInstruction(InstructionIR.simple(Opcode.ADD_INT, opTmp, keyReg, opOne));
+                prologue.addInstruction(InstructionIR.simple(Opcode.MUL_INT, keyReg, keyReg, opTmp));
+                prologue.addInstruction(InstructionIR.simple(Opcode.AND_INT, keyReg, keyReg, opOne));
+                prologue.addInstruction(InstructionIR.branchIf(Opcode.IF_NEZ, originalBlocks.get(1).getId(), keyReg));
+            } else {
+                prologue.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+            }
 
             // 6. 单层主分发器 switch 指令（小方法或低强度模式）
             InstructionIR switchInstr = InstructionIR.simple(

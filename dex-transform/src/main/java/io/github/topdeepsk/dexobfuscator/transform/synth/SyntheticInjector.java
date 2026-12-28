@@ -86,8 +86,19 @@ public final class SyntheticInjector {
     private final List<StateFieldSpec> stateFieldSpecs = new ArrayList<>();
     private final Map<Integer, IndirectCallPlan> indirectIntCache = new LinkedHashMap<>();
     private final Map<String, IndirectCallPlan> indirectStringCache = new LinkedHashMap<>();
-    private final List<ClassIR> constRouterClasses = new ArrayList<>();
-    private final List<ClassIR> stringRouterClasses = new ArrayList<>();
+    /** 合并整型与字符串常量路由类池，最大化触发 DEX 同参数列表不同返回类型重载 */
+    private final List<ClassIR> sharedRouterClasses = new ArrayList<>();
+    /** DEX 返回类型重载池：按 classKey|paramTypes 复用同名方法于不同 returnType（DEX/ART 合法，Java 源码非法） */
+    private final Map<String, List<OverloadBucket>> overloadBucketsByClassAndParams = new HashMap<>();
+
+    private static final class OverloadBucket {
+        final String name;
+        final Set<String> usedReturnTypes = new HashSet<>();
+
+        OverloadBucket(String name) {
+            this.name = name;
+        }
+    }
     private final List<VaultShard> vaultShards = new ArrayList<>();
     private final Map<String, VaultEntry> vaultStringCache = new LinkedHashMap<>();
     private static final int STATE_FIELD_COUNT = 24;
@@ -439,7 +450,7 @@ public final class SyntheticInjector {
         int insSize = DexTypeUtils.calculateParameterRegisterCount(true, trampolineParams);
         int localRegs = "V".equals(retType) ? 0 : (DexTypeUtils.isWideType(retType) ? 2 : 1);
         int totalRegs = localRegs + insSize;
-        String trampolineName = nextRandomMemberName(trampolineClass.getType());
+        String trampolineName = nextOverloadedMethodName(trampolineClass.getType(), trampolineParams, retType);
 
         MethodIR m = new MethodIR(
                 trampolineClass.getType(), trampolineName, trampolineParams, List.of(), retType,
@@ -757,8 +768,8 @@ public final class SyntheticInjector {
         StateFieldSpec fC = fields.get(2);
 
         int idx = indirectIntCache.size();
-        ClassIR routerCls = getOrCreateRouterClass(constRouterClasses, idx);
-        String methodName = nextRandomMemberName(routerCls.getType());
+        ClassIR routerCls = getOrCreateRouterClass(sharedRouterClasses, idx);
+        String methodName = nextOverloadedMethodName(routerCls.getType(), List.of(), "I");
         MethodIR m = new MethodIR(
                 routerCls.getType(), methodName, List.of(), List.of(), "I",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
@@ -848,8 +859,8 @@ public final class SyntheticInjector {
         StateFieldSpec fC = fields.get(2);
 
         int idx = indirectStringCache.size();
-        ClassIR routerCls = getOrCreateRouterClass(stringRouterClasses, idx);
-        String methodName = nextRandomMemberName(routerCls.getType());
+        ClassIR routerCls = getOrCreateRouterClass(sharedRouterClasses, idx);
+        String methodName = nextOverloadedMethodName(routerCls.getType(), List.of(), "Ljava/lang/String;");
         MethodIR m = new MethodIR(
                 routerCls.getType(), methodName, List.of(), List.of(), "Ljava/lang/String;",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
@@ -938,7 +949,7 @@ public final class SyntheticInjector {
         // 固定预留 2 个局部槽（v0, v1），既可用于状态校验又可承接 32/64 位返回值
         int localRegs = 2;
         int totalRegs = localRegs + insSize;
-        String trampolineName = nextRandomMemberName(trampolineClass.getType());
+        String trampolineName = nextOverloadedMethodName(trampolineClass.getType(), trampolineParams, retType);
 
         MethodIR m = new MethodIR(
                 trampolineClass.getType(), trampolineName, trampolineParams, List.of(), retType,
@@ -1051,7 +1062,7 @@ public final class SyntheticInjector {
             List<StateFieldSpec> gateFields = pickDistinctStateFieldsExcluding(2, current.requiredWrites(), rng);
             StateFieldSpec fA = gateFields.get(0);
             StateFieldSpec fB = gateFields.get(1);
-            String relayName = nextRandomMemberName(relayCls.getType());
+            String relayName = nextOverloadedMethodName(relayCls.getType(), paramTypes, retType);
             relayMethodCounter++;
 
             MethodIR m = new MethodIR(
@@ -1675,6 +1686,27 @@ public final class SyntheticInjector {
                 return name;
             }
         }
+    }
+
+    /**
+     * DEX 返回类型重载分配器：
+     * 在同一类内，对于相同参数列表 (paramTypes) 但不同返回类型 (returnType) 的方法优先复用完全相同的方法名。
+     * DEX 字节码与 ART 运行时 100% 合法，但合法 Java 源码语法不允许仅靠返回类型区分重载，可有效干扰反编译输出。
+     */
+    private String nextOverloadedMethodName(String classKey, List<String> paramTypes, String returnType) {
+        String key = classKey + "|" + String.join(",", paramTypes);
+        List<OverloadBucket> buckets = overloadBucketsByClassAndParams.computeIfAbsent(key, k -> new ArrayList<>());
+        for (OverloadBucket bucket : buckets) {
+            if (!bucket.usedReturnTypes.contains(returnType)) {
+                bucket.usedReturnTypes.add(returnType);
+                return bucket.name;
+            }
+        }
+        String freshName = nextRandomMemberName(classKey);
+        OverloadBucket created = new OverloadBucket(freshName);
+        created.usedReturnTypes.add(returnType);
+        buckets.add(created);
+        return freshName;
     }
 
     private String randomLowerSegment(int length) {
