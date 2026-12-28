@@ -249,13 +249,22 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                     continue;
                 }
                 TypeState outSt = outEnv.get(r);
-                if (outSt == null || outSt.getKind() == TypeState.Kind.UNKNOWN
-                        || outSt.getKind() == TypeState.Kind.ZERO
-                        || outSt.getKind() == TypeState.Kind.NULL) {
+                if (outSt == null || outSt.getKind() == TypeState.Kind.UNKNOWN) {
                     continue;
                 }
                 if (mergeStrictForDispatcher(required, outSt) == null) {
                     return PassResult.unchanged();
+                }
+                // 宽寄存器还必须校验高半槽 r+1，防止其他块用 32 位整型污染宽寄存器高半槽导致 ART 报 Long(Low)/Integer
+                if (isWideLowState(required) && r + 1 < outEnv.size()) {
+                    TypeState outStHi = outEnv.get(r + 1);
+                    if (outStHi != null && outStHi.getKind() != TypeState.Kind.UNKNOWN) {
+                        TypeState.Kind expectedHi = required.getKind() == TypeState.Kind.LONG
+                                ? TypeState.Kind.LONG_HI : TypeState.Kind.DOUBLE_HI;
+                        if (outStHi.getKind() != expectedHi) {
+                            return PassResult.unchanged();
+                        }
+                    }
                 }
             }
         }
