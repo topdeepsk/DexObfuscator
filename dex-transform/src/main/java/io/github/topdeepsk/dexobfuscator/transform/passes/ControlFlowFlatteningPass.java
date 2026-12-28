@@ -610,6 +610,66 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             }
         }
 
+        // 7b. 处理保留在状态机外的 catchHandler 块的出边：
+        //     若 catchBlock 原本顺序直落或跳转到被平坦化的普通块，必须显式写入目标状态（直接赋值，不用差分）并跳回 dispatcher，
+        //     防止布局重排后前一个 catchBlock 错误直落进下一个含 move-exception 的 catchBlock 触发 ART invalid use of move-exception。
+        for (BasicBlock cb : catchBlocks) {
+            List<InstructionIR> cInstrs = cb.getInstructions();
+            if (cInstrs.isEmpty()) {
+                Integer ft = fallThroughMap.get(cb.getId());
+                if (ft != null) {
+                    if (blockToState.containsKey(ft)) {
+                        emitDirectStateGoto(cInstrs, stateReg, outerReg, blockToState.get(ft),
+                                nestedDispatch ? blockToOuterState.get(ft) : 0, dispatcher.getId());
+                    } else {
+                        cInstrs.add(InstructionIR.gotoBlock(ft));
+                    }
+                }
+                continue;
+            }
+            InstructionIR cLast = cInstrs.get(cInstrs.size() - 1);
+            Opcode cOp = cLast.getOpcode();
+            if (cOp == Opcode.GOTO || cOp == Opcode.GOTO_16 || cOp == Opcode.GOTO_32) {
+                int tgt = cLast.getBranchTargetBlockId();
+                if (blockToState.containsKey(tgt)) {
+                    cInstrs.remove(cInstrs.size() - 1);
+                    emitDirectStateGoto(cInstrs, stateReg, outerReg, blockToState.get(tgt),
+                            nestedDispatch ? blockToOuterState.get(tgt) : 0, dispatcher.getId());
+                }
+            } else if (cLast.getOpcodeInfo().getCategory() == InstructionCategory.CONDITIONAL_BRANCH) {
+                int trueTgt = cLast.getBranchTargetBlockId();
+                Integer falseTgt = fallThroughMap.get(cb.getId());
+                if (blockToState.containsKey(trueTgt)) {
+                    BasicBlock tb = method.createBasicBlock();
+                    emitDirectStateGoto(tb.getInstructions(), stateReg, outerReg, blockToState.get(trueTgt),
+                            nestedDispatch ? blockToOuterState.get(trueTgt) : 0, dispatcher.getId());
+                    extraBridgeBlocks.add(tb);
+                    cLast.setBranchTargetBlockId(tb.getId());
+                }
+                if (falseTgt != null) {
+                    BasicBlock fb = method.createBasicBlock();
+                    if (blockToState.containsKey(falseTgt)) {
+                        emitDirectStateGoto(fb.getInstructions(), stateReg, outerReg, blockToState.get(falseTgt),
+                                nestedDispatch ? blockToOuterState.get(falseTgt) : 0, dispatcher.getId());
+                    } else {
+                        fb.addInstruction(InstructionIR.gotoBlock(falseTgt));
+                    }
+                    extraBridgeBlocks.add(fb);
+                    fallThroughBridgeMap.put(cb.getId(), fb);
+                }
+            } else if (!cLast.getOpcodeInfo().getEffect().isTerminator()) {
+                Integer ft = fallThroughMap.get(cb.getId());
+                if (ft != null) {
+                    if (blockToState.containsKey(ft)) {
+                        emitDirectStateGoto(cInstrs, stateReg, outerReg, blockToState.get(ft),
+                                nestedDispatch ? blockToOuterState.get(ft) : 0, dispatcher.getId());
+                    } else {
+                        cInstrs.add(InstructionIR.gotoBlock(ft));
+                    }
+                }
+            }
+        }
+
         // 8. 确定性打乱原始块、子分发器与虚假 case 块物理顺序，同时保持条件分支块/子分发器与其必邻块物理相邻
         List<BasicBlock> shuffled = new ArrayList<>(originalBlocks);
         shuffled.addAll(extraDispatcherBlocks);
@@ -637,11 +697,16 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 placed.add(extra);
             }
         }
-        // 保留未进入状态机的 catchHandler 块在布局末尾，原 TryRegion 受保护块 ID 映射保持完整
+        // 保留未进入状态机的 catchHandler 块在布局末尾，若其存在必邻 fall-through 桥接块则紧随其后
         for (BasicBlock cb : catchBlocks) {
             if (!placed.contains(cb)) {
                 finalLayout.add(cb);
                 placed.add(cb);
+                BasicBlock cbFt = fallThroughBridgeMap.get(cb.getId());
+                if (cbFt != null && !placed.contains(cbFt)) {
+                    finalLayout.add(cbFt);
+                    placed.add(cbFt);
+                }
             }
         }
 
@@ -686,6 +751,21 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 curInner, targetInner, curOuter, targetOuter, true, rng
         );
         return decoyBlock;
+    }
+
+    private void emitDirectStateGoto(
+            List<InstructionIR> targetInstrs,
+            int stateReg,
+            int outerReg,
+            int targetInner,
+            int targetOuter,
+            int dispatcherId
+    ) {
+        if (outerReg >= 0) {
+            targetInstrs.add(InstructionIR.constInt(outerReg, targetOuter));
+        }
+        targetInstrs.add(InstructionIR.constInt(stateReg, targetInner));
+        targetInstrs.add(InstructionIR.gotoBlock(dispatcherId));
     }
 
     private void emitFullStateTransition(
