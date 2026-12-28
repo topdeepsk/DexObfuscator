@@ -357,13 +357,26 @@ public final class TypeAnalyzer {
             case ARRAY_GET -> {
                 if (!regs.isEmpty()) {
                     int dst = regs.get(0);
-                    if (op == Opcode.AGET_WIDE) env.setWide(dst, TypeState.LONG);
-                    else if (op == Opcode.AGET_OBJECT) env.set(dst, TypeState.OBJECT);
-                    else if (op == Opcode.AGET_BOOLEAN) env.set(dst, TypeState.BOOLEAN);
+                    String arrDesc = null;
+                    if (regs.size() >= 2) {
+                        TypeState arrSt = env.get(regs.get(1));
+                        if (arrSt != null) {
+                            arrDesc = arrSt.getReferenceDescriptor();
+                        }
+                    }
+                    if (op == Opcode.AGET_WIDE) {
+                        env.setWide(dst, "[D".equals(arrDesc) ? TypeState.DOUBLE : TypeState.LONG);
+                    } else if (op == Opcode.AGET_OBJECT) {
+                        if (arrDesc != null && arrDesc.startsWith("[") && arrDesc.length() > 1) {
+                            env.set(dst, TypeState.fromDescriptor(arrDesc.substring(1)));
+                        } else {
+                            env.set(dst, TypeState.OBJECT);
+                        }
+                    } else if (op == Opcode.AGET_BOOLEAN) env.set(dst, TypeState.BOOLEAN);
                     else if (op == Opcode.AGET_BYTE) env.set(dst, TypeState.BYTE);
                     else if (op == Opcode.AGET_CHAR) env.set(dst, TypeState.CHAR);
                     else if (op == Opcode.AGET_SHORT) env.set(dst, TypeState.SHORT);
-                    else env.set(dst, TypeState.INT);
+                    else env.set(dst, "[F".equals(arrDesc) ? TypeState.FLOAT : TypeState.INT);
                 }
             }
             case INSTANCE_GET, STATIC_GET -> {
