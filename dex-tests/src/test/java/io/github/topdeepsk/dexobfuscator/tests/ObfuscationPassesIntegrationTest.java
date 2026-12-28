@@ -203,20 +203,24 @@ final class ObfuscationPassesIntegrationTest {
         MethodIR origConst = findMethod(origIr, TestDexFactory.MAIN_CLASS, "constAndAffine");
         MethodIR obfConst = findMethod(obfIr, TestDexFactory.MAIN_CLASS, "constAndAffine");
 
+        Map<String, Integer> staticFields = new HashMap<>();
         for (int[] pair : intPairs) {
-            assertEquals(evalIntMethod(origCalc, pair[0], pair[1]), evalIntMethod(obfCalc, pair[0], pair[1]),
+            assertEquals(evalIntMethod(origIr, origCalc, staticFields, pair[0], pair[1]),
+                    evalIntMethod(obfIr, obfCalc, staticFields, pair[0], pair[1]),
                     "calcInt(" + pair[0] + "," + pair[1] + ") 混淆前后返回值必须比特级一致");
-            assertEquals(evalIntMethod(origBranch, pair[0], pair[1]), evalIntMethod(obfBranch, pair[0], pair[1]),
+            assertEquals(evalIntMethod(origIr, origBranch, staticFields, pair[0], pair[1]),
+                    evalIntMethod(obfIr, obfBranch, staticFields, pair[0], pair[1]),
                     "branchPhi(" + pair[0] + "," + pair[1] + ") 混淆前后返回值必须比特级一致");
-            assertEquals(evalIntMethod(origConst, pair[0]), evalIntMethod(obfConst, pair[0]),
+            assertEquals(evalIntMethod(origIr, origConst, staticFields, pair[0]),
+                    evalIntMethod(obfIr, obfConst, staticFields, pair[0]),
                     "constAndAffine(" + pair[0] + ") 混淆前后返回值必须比特级一致");
         }
     }
 
     /**
-     * 轻量级 Dalvik IR 解释器（仅用于差分语义测试：支持 32 位整型算术/位运算/常量/分支/switch/无栈异常路由/合成静态字段）。
+     * 轻量级 Dalvik IR 解释器（仅用于差分语义测试：支持 32 位整型算术/位运算/常量/分支/switch/无栈异常路由/跨类静态字段与静态路由调用）。
      */
-    private static int evalIntMethod(MethodIR method, int... args) {
+    private static int evalIntMethod(ApplicationIR app, MethodIR method, Map<String, Integer> staticFields, int... args) {
         method.canonicalizeRegisterLayout();
         int[] regs = new int[Math.max(method.getRegisterCount(), method.getTotalVirtualRegisterSpace()) + 4];
         int firstParam = method.getRegisterCount() - method.getParameterRegisterCount();
@@ -266,8 +270,25 @@ final class ObfuscationPassesIntegrationTest {
                     case NEG_INT -> regs[r.get(0)] = -regs[r.get(1)];
                     case NOT_INT -> regs[r.get(0)] = ~regs[r.get(1)];
                     case SGET -> {
-                        // 合成不透明静态状态字段为任意偶数（如 42）
-                        regs[r.get(0)] = 42;
+                        String key = ins.getReference().toString();
+                        regs[r.get(0)] = staticFields.getOrDefault(key, 42);
+                    }
+                    case SPUT -> {
+                        String key = ins.getReference().toString();
+                        staticFields.put(key, regs[r.get(0)]);
+                    }
+                    case INVOKE_STATIC -> {
+                        com.android.tools.smali.dexlib2.iface.reference.MethodReference mr =
+                                (com.android.tools.smali.dexlib2.iface.reference.MethodReference) ins.getReference();
+                        MethodIR callee = findMethod(app, mr.getDefiningClass(), mr.getName());
+                        int[] callArgs = new int[r.size()];
+                        for (int k = 0; k < r.size(); k++) {
+                            callArgs[k] = regs[r.get(k)];
+                        }
+                        int retVal = evalIntMethod(app, callee, staticFields, callArgs);
+                        if (ins.getFusedMoveResult() != null) {
+                            regs[ins.getFusedMoveResult().getResultRegister()] = retVal;
+                        }
                     }
                     case SGET_OBJECT -> {
                         // 合成单例异常对象占位句柄

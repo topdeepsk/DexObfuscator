@@ -100,13 +100,18 @@ public final class ExceptionControlFlowPass implements MethodPass {
             int depth = loops.getLoopDepth(block.getId());
             List<InstructionIR> instrs = block.getInstructions();
 
-            // 高强度 + CFF 耦合：将平坦化块末尾的 GOTO 分发器回边改写为无栈异常 throw/catch 路由，瓦解 JADX 结构化恢复
+            // 高强度 + CFF 耦合：将平坦化块尾部的真实状态转移指令与回边一并迁入 catch 块执行，彻底杜绝空 catch {}
             if (hasSwitchDispatcher && depth == 1 && cffEdgeInjected < maxCffEdges && !instrs.isEmpty()) {
+                int safeStart = block.getSafeInsertStartIndex();
                 InstructionIR last = instrs.get(instrs.size() - 1);
                 Opcode lastOp = last.getOpcode();
                 if ((lastOp == Opcode.GOTO || lastOp == Opcode.GOTO_16 || lastOp == Opcode.GOTO_32)
+                        && (instrs.size() - safeStart) >= 3
                         && rng.chance(opt.getProbability())) {
-                    int origTarget = last.getBranchTargetBlockId();
+                    int splitIdx = Math.max(safeStart + 1, instrs.size() - 3);
+                    List<InstructionIR> suffix = new ArrayList<>(instrs.subList(splitIdx, instrs.size()));
+                    instrs.subList(splitIdx, instrs.size()).clear();
+
                     BasicBlock throwBlock = method.createBasicBlock();
                     int excReg = method.allocateVirtualRegister(false);
                     throwBlock.addInstruction(InstructionIR.withReference(Opcode.SGET_OBJECT, excField, excReg));
@@ -116,9 +121,9 @@ public final class ExceptionControlFlowPass implements MethodPass {
                     catchBlock.setCatchHandler(true);
                     int caughtReg = method.allocateVirtualRegister(false);
                     catchBlock.addInstruction(InstructionIR.simple(Opcode.MOVE_EXCEPTION, caughtReg));
-                    catchBlock.addInstruction(InstructionIR.gotoBlock(origTarget));
+                    catchBlock.getInstructions().addAll(suffix);
 
-                    last.setBranchTargetBlockId(throwBlock.getId());
+                    instrs.add(InstructionIR.gotoBlock(throwBlock.getId()));
                     method.getTryRegions().add(new TryRegion(
                             Set.of(throwBlock.getId()),
                             List.of(new CatchHandler(excType, catchBlock.getId()))

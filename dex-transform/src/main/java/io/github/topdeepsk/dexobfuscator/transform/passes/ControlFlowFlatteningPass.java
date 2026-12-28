@@ -343,6 +343,10 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SGET, stateField, rTmp));
                 decoyBlock.addInstruction(InstructionIR.simple(Opcode.XOR_INT, rTmp, rTmp, stateReg));
                 decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SPUT, sinkField, rTmp));
+                io.github.topdeepsk.dexobfuscator.transform.synth.SyntheticInjector.StateFieldSpec decoySpec =
+                        context.getSyntheticInjector().pickRandomStateField(rng);
+                decoyBlock.addInstruction(InstructionIR.constInt(rTmp, decoySpec.pickFakeValue(rng)));
+                decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SPUT, decoySpec.field(), rTmp));
                 emitStateTransition(decoyBlock.getInstructions(), stateReg, keyReg, decoyKey, entryState, true, rng);
                 decoyBlock.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
                 cases.add(new SwitchCaseEntry(decoyKey, decoyBlock.getId()));

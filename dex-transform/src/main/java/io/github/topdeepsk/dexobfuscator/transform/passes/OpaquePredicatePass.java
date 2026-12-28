@@ -19,6 +19,7 @@ import io.github.topdeepsk.dexobfuscator.transform.framework.PassContext;
 import io.github.topdeepsk.dexobfuscator.transform.framework.PassResult;
 import io.github.topdeepsk.dexobfuscator.transform.framework.PreservedAnalyses;
 import io.github.topdeepsk.dexobfuscator.transform.primitives.OpaquePredicateGen;
+import io.github.topdeepsk.dexobfuscator.transform.synth.SyntheticInjector;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -107,7 +108,7 @@ public final class OpaquePredicatePass implements MethodPass {
             realCont.getInstructions().addAll(tail);
 
             BasicBlock decoy = method.createBasicBlock();
-            populateTypeSafeDecoy(method, decoy, realCont.getId(), stateField, sinkField, rng);
+            populateTypeSafeDecoy(method, decoy, realCont.getId(), stateField, sinkField, context, rng);
 
             boolean useAlwaysTrue = rng.nextBoolean();
             if (useAlwaysTrue) {
@@ -145,9 +146,10 @@ public final class OpaquePredicatePass implements MethodPass {
             int returnBlockId,
             FieldReference stateField,
             FieldReference sinkField,
+            PassContext context,
             DeterministicRandom rng
     ) {
-        // 仅使用新分配的局部基本整型临时寄存器，并写入全局静态 SINK 字段制造不可 DCE 的副作用
+        // 仅使用新分配的局部基本整型临时寄存器，写入全局 SINK 并向 StateHub 随机字段写入匹配假分支的诱饵值
         int r1 = method.allocateVirtualRegister(false);
         int r2 = method.allocateVirtualRegister(false);
         decoy.addInstruction(InstructionIR.withReference(Opcode.SGET, stateField, r1));
@@ -156,6 +158,9 @@ public final class OpaquePredicatePass implements MethodPass {
         decoy.addInstruction(InstructionIR.simple(Opcode.MUL_INT, r1, r1, r2));
         decoy.addInstruction(InstructionIR.simple(Opcode.ADD_INT, r1, r1, r2));
         decoy.addInstruction(InstructionIR.withReference(Opcode.SPUT, sinkField, r1));
+        SyntheticInjector.StateFieldSpec decoySpec = context.getSyntheticInjector().pickRandomStateField(rng);
+        decoy.addInstruction(InstructionIR.constInt(r2, decoySpec.pickFakeValue(rng)));
+        decoy.addInstruction(InstructionIR.withReference(Opcode.SPUT, decoySpec.field(), r2));
         decoy.addInstruction(InstructionIR.gotoBlock(returnBlockId));
     }
 

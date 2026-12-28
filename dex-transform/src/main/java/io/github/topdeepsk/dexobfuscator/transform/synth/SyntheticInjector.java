@@ -13,6 +13,7 @@ import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReferen
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodHandleReference;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodProtoReference;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference;
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableTypeReference;
 import com.android.tools.smali.dexlib2.immutable.value.ImmutableStringEncodedValue;
 import io.github.topdeepsk.dexobfuscator.core.config.ObfuscationConfig;
@@ -58,9 +59,36 @@ public final class SyntheticInjector {
     private FieldReference opaqueSinkField;
     private ClassIR trampolineClass;
     private final Map<String, MethodReference> trampolineCache = new LinkedHashMap<>();
+    private final Map<String, IndirectCallPlan> gatedTrampolineCache = new LinkedHashMap<>();
+    private final List<StateFieldSpec> stateFieldSpecs = new ArrayList<>();
+    private final Map<Integer, IndirectCallPlan> indirectIntCache = new LinkedHashMap<>();
+    private final Map<String, IndirectCallPlan> indirectStringCache = new LinkedHashMap<>();
+    private final List<ClassIR> constRouterClasses = new ArrayList<>();
+    private final List<ClassIR> stringRouterClasses = new ArrayList<>();
+    private static final int STATE_FIELD_COUNT = 24;
+    private static final int MAX_INDIRECT_INT_METHODS = 1024;
+    private static final int MAX_INDIRECT_STRING_METHODS = 1024;
+    private static final int MAX_METHODS_PER_ROUTER_CLASS = 256;
     private MethodReference reflectionProxyMethod;
     private MethodReference bootstrapMethodRef;
     private int callSiteCounter = 0;
+
+    /**
+     * 跨类状态路由字段规格：
+     * 全局所有真实可达路径只允许写入唯一的 trueValue（保证 JMM 下绝对线程安全与可重入），
+     * 而 <clinit> 与全应用不可达假分支均写入 fakeValue1 / fakeValue2 误导静态分析。
+     */
+    public record StateFieldSpec(FieldReference field, int trueValue, int fakeValue1, int fakeValue2) {
+        public int pickFakeValue(DeterministicRandom rng) {
+            return rng.nextBoolean() ? fakeValue1 : fakeValue2;
+        }
+    }
+
+    /**
+     * 跨类间接调用方案：调用前需依次将 requiredWrites 中的每个静态字段置为对应 trueValue，再调用 method。
+     */
+    public record IndirectCallPlan(MethodReference method, List<StateFieldSpec> requiredWrites) {
+    }
 
     public SyntheticInjector(ApplicationIR application, ObfuscationConfig config, DeterministicRandom random) {
         this.application = application;
@@ -537,6 +565,419 @@ public final class SyntheticInjector {
         cls.getMethods().add(bsm);
         bootstrapMethodRef = new ImmutableMethodReference(classType, "bootstrap", params, "Ljava/lang/invoke/CallSite;");
         return bootstrapMethodRef;
+    }
+
+    /**
+     * 按需注入跨类状态字段池类 StateHub（含 24 个静态 int 字段 r0..r23）。
+     * 每个字段在全局真实路径上绑定唯一不变量 trueValue，在 <clinit> 中刻意初始化为假分支值 fakeValue1，
+     * 并在全应用不可达假分支中被随机写入 fakeValue1/fakeValue2，彻底破坏跨类常量传播。
+     */
+    public List<StateFieldSpec> ensureStateHub() {
+        if (!stateFieldSpecs.isEmpty()) {
+            return stateFieldSpecs;
+        }
+        String classType = SYNTH_PACKAGE + "StateHub;";
+        ClassIR cls = findOrCreateSyntheticClass(classType, "Ljava/lang/Object;");
+
+        MethodIR clinit = new MethodIR(
+                classType, "<clinit>", List.of(), List.of(), "V",
+                AccessFlags.STATIC.getValue() | AccessFlags.CONSTRUCTOR.getValue(),
+                Set.of(), null, 1, 0
+        );
+        BasicBlock bb = clinit.createBasicBlock();
+        bb.setEntry(true);
+
+        for (int i = 0; i < STATE_FIELD_COUNT; i++) {
+            String fieldName = "r" + i;
+            cls.getFields().add(new ImmutableField(
+                    classType, fieldName, "I",
+                    AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
+                    null, Set.of(), Set.of()
+            ));
+            FieldReference fieldRef = new ImmutableFieldReference(classType, fieldName, "I");
+            int trueVal = nonZeroRandom(random);
+            int fake1 = distinctRandom(random, trueVal, 0);
+            int fake2 = distinctRandom(random, trueVal, fake1);
+            StateFieldSpec spec = new StateFieldSpec(fieldRef, trueVal, fake1, fake2);
+            stateFieldSpecs.add(spec);
+
+            // 在 <clinit> 中刻意写入假值 fake1，误导仅检查静态初始化器的逆向分析
+            bb.addInstruction(InstructionIR.constInt(0, fake1));
+            bb.addInstruction(InstructionIR.withReference(Opcode.SPUT, fieldRef, 0));
+        }
+        bb.addInstruction(InstructionIR.simple(Opcode.RETURN_VOID));
+        cls.getMethods().add(clinit);
+        return stateFieldSpecs;
+    }
+
+    /**
+     * 随机选取 1 个状态字段规格，供不可达假分支执行诱饵写入污染。
+     */
+    public StateFieldSpec pickRandomStateField(DeterministicRandom rng) {
+        List<StateFieldSpec> specs = ensureStateHub();
+        return specs.get(rng.nextInt(specs.size()));
+    }
+
+    /**
+     * 随机选取 count 个互不相同的状态字段规格，供跨类间接路由决策树使用。
+     */
+    public List<StateFieldSpec> pickDistinctStateFields(int count, DeterministicRandom rng) {
+        List<StateFieldSpec> specs = ensureStateHub();
+        int n = Math.min(count, specs.size());
+        List<StateFieldSpec> picked = new ArrayList<>(n);
+        java.util.Set<Integer> used = new java.util.HashSet<>();
+        while (picked.size() < n) {
+            int idx = rng.nextInt(specs.size());
+            if (used.add(idx)) {
+                picked.add(specs.get(idx));
+            }
+        }
+        return picked;
+    }
+
+    /**
+     * 为指定 32 位整型常量注册跨类状态决策树路由方法（0 参数，3 层嵌套 if/else if/else）。
+     * 按常量值自动去重；超过方法数上限时返回 null 以便回退到常规常量拆分。
+     */
+    public IndirectCallPlan registerIndirectIntConstant(int realValue, DeterministicRandom rng) {
+        IndirectCallPlan existing = indirectIntCache.get(realValue);
+        if (existing != null) {
+            return existing;
+        }
+        if (indirectIntCache.size() >= MAX_INDIRECT_INT_METHODS) {
+            return null;
+        }
+        List<StateFieldSpec> fields = pickDistinctStateFields(3, rng);
+        StateFieldSpec fA = fields.get(0);
+        StateFieldSpec fB = fields.get(1);
+        StateFieldSpec fC = fields.get(2);
+
+        int idx = indirectIntCache.size();
+        ClassIR routerCls = getOrCreateRouterClass(constRouterClasses, "ConstRouter", idx);
+        String methodName = "c_" + idx;
+        MethodIR m = new MethodIR(
+                routerCls.getType(), methodName, List.of(), List.of(), "I",
+                AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
+                Set.of(), null, 2, 0
+        );
+
+        BasicBlock bbCheckA = m.createBasicBlock();
+        bbCheckA.setEntry(true);
+        BasicBlock bbCheckB = m.createBasicBlock();
+        BasicBlock bbCheckC = m.createBasicBlock();
+        BasicBlock bbRealRet = m.createBasicBlock();
+        BasicBlock bbCheckCFake = m.createBasicBlock();
+        BasicBlock bbFakeRetC1 = m.createBasicBlock();
+        BasicBlock bbFakeRetC2 = m.createBasicBlock();
+        BasicBlock bbCheckBFake = m.createBasicBlock();
+        BasicBlock bbFakeRetB1 = m.createBasicBlock();
+        BasicBlock bbFakeRetB2 = m.createBasicBlock();
+        BasicBlock bbFakeRetA = m.createBasicBlock();
+
+        // if (rA == trueA) -> bbCheckB else -> bbFakeRetA
+        bbCheckA.addInstruction(InstructionIR.withReference(Opcode.SGET, fA.field(), 0));
+        bbCheckA.addInstruction(InstructionIR.constInt(1, fA.trueValue()));
+        bbCheckA.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbFakeRetA.getId(), 0, 1));
+
+        // if (rB == trueB) -> bbCheckC else -> bbCheckBFake
+        bbCheckB.addInstruction(InstructionIR.withReference(Opcode.SGET, fB.field(), 0));
+        bbCheckB.addInstruction(InstructionIR.constInt(1, fB.trueValue()));
+        bbCheckB.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbCheckBFake.getId(), 0, 1));
+
+        // if (rC == trueC) -> bbRealRet else -> bbCheckCFake
+        bbCheckC.addInstruction(InstructionIR.withReference(Opcode.SGET, fC.field(), 0));
+        bbCheckC.addInstruction(InstructionIR.constInt(1, fC.trueValue()));
+        bbCheckC.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbCheckCFake.getId(), 0, 1));
+
+        // 真实返回分支
+        bbRealRet.addInstruction(InstructionIR.constInt(0, realValue));
+        bbRealRet.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+
+        // else if (rC == fakeC1) -> bbFakeRetC1 else -> bbFakeRetC2
+        bbCheckCFake.addInstruction(InstructionIR.constInt(1, fC.fakeValue1()));
+        bbCheckCFake.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbFakeRetC2.getId(), 0, 1));
+
+        bbFakeRetC1.addInstruction(InstructionIR.constInt(0, distinctRandom(rng, realValue, 0)));
+        bbFakeRetC1.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+
+        bbFakeRetC2.addInstruction(InstructionIR.constInt(0, distinctRandom(rng, realValue, 1)));
+        bbFakeRetC2.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+
+        // else if (rB == fakeB1) -> bbFakeRetB1 else -> bbFakeRetB2
+        bbCheckBFake.addInstruction(InstructionIR.constInt(1, fB.fakeValue1()));
+        bbCheckBFake.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbFakeRetB2.getId(), 0, 1));
+
+        bbFakeRetB1.addInstruction(InstructionIR.constInt(0, distinctRandom(rng, realValue, 2)));
+        bbFakeRetB1.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+
+        bbFakeRetB2.addInstruction(InstructionIR.constInt(0, distinctRandom(rng, realValue, 3)));
+        bbFakeRetB2.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+
+        // 最外层 else
+        bbFakeRetA.addInstruction(InstructionIR.constInt(0, distinctRandom(rng, realValue, 4)));
+        bbFakeRetA.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+
+        routerCls.getMethods().add(m);
+        MethodReference ref = new ImmutableMethodReference(routerCls.getType(), methodName, List.of(), "I");
+        IndirectCallPlan plan = new IndirectCallPlan(ref, List.copyOf(fields));
+        indirectIntCache.put(realValue, plan);
+        return plan;
+    }
+
+    /**
+     * 为指定字符串常量注册跨类状态决策树解密路由方法（0 参数，3 层嵌套 if/else if/else）。
+     * 真实分支与假分支均调用 StringDecryptor.d(...) 返回密文解密结果，按明文自动去重。
+     */
+    public IndirectCallPlan registerIndirectStringConstant(String plainString, DeterministicRandom rng) {
+        IndirectCallPlan existing = indirectStringCache.get(plainString);
+        if (existing != null) {
+            return existing;
+        }
+        if (indirectStringCache.size() >= MAX_INDIRECT_STRING_METHODS) {
+            return null;
+        }
+        MethodReference decryptRef = ensureStringDecryptor();
+        FieldReference sinkField = ensureOpaqueSinkField();
+        List<StateFieldSpec> fields = pickDistinctStateFields(3, rng);
+        StateFieldSpec fA = fields.get(0);
+        StateFieldSpec fB = fields.get(1);
+        StateFieldSpec fC = fields.get(2);
+
+        int idx = indirectStringCache.size();
+        ClassIR routerCls = getOrCreateRouterClass(stringRouterClasses, "StringRouter", idx);
+        String methodName = "s_" + idx;
+        MethodIR m = new MethodIR(
+                routerCls.getType(), methodName, List.of(), List.of(), "Ljava/lang/String;",
+                AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
+                Set.of(), null, 3, 0
+        );
+
+        BasicBlock bbCheckA = m.createBasicBlock();
+        bbCheckA.setEntry(true);
+        BasicBlock bbCheckB = m.createBasicBlock();
+        BasicBlock bbCheckC = m.createBasicBlock();
+        BasicBlock bbRealRet = m.createBasicBlock();
+        BasicBlock bbCheckCFake = m.createBasicBlock();
+        BasicBlock bbFakeRetC1 = m.createBasicBlock();
+        BasicBlock bbFakeRetC2 = m.createBasicBlock();
+        BasicBlock bbFakeRetB = m.createBasicBlock();
+        BasicBlock bbFakeRetA = m.createBasicBlock();
+
+        bbCheckA.addInstruction(InstructionIR.withReference(Opcode.SGET, fA.field(), 0));
+        bbCheckA.addInstruction(InstructionIR.constInt(1, fA.trueValue()));
+        bbCheckA.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbFakeRetA.getId(), 0, 1));
+
+        bbCheckB.addInstruction(InstructionIR.withReference(Opcode.SGET, fB.field(), 0));
+        bbCheckB.addInstruction(InstructionIR.constInt(1, fB.trueValue()));
+        bbCheckB.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbFakeRetB.getId(), 0, 1));
+
+        bbCheckC.addInstruction(InstructionIR.withReference(Opcode.SGET, fC.field(), 0));
+        bbCheckC.addInstruction(InstructionIR.constInt(1, fC.trueValue()));
+        bbCheckC.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbCheckCFake.getId(), 0, 1));
+
+        // 真实分支：解密明文并返回
+        emitDecryptStringReturn(bbRealRet, decryptRef, plainString, rng);
+
+        // else if (rC == fakeC1)
+        bbCheckCFake.addInstruction(InstructionIR.constInt(1, fC.fakeValue1()));
+        bbCheckCFake.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbFakeRetC2.getId(), 0, 1));
+
+        emitDecoyStringReturn(bbFakeRetC1, decryptRef, sinkField, plainString.length(), rng);
+        emitDecoyStringReturn(bbFakeRetC2, decryptRef, sinkField, plainString.length(), rng);
+        emitDecoyStringReturn(bbFakeRetB, decryptRef, sinkField, plainString.length(), rng);
+        emitDecoyStringReturn(bbFakeRetA, decryptRef, sinkField, plainString.length(), rng);
+
+        routerCls.getMethods().add(m);
+        MethodReference ref = new ImmutableMethodReference(
+                routerCls.getType(), methodName, List.of(), "Ljava/lang/String;"
+        );
+        IndirectCallPlan plan = new IndirectCallPlan(ref, List.copyOf(fields));
+        indirectStringCache.put(plainString, plan);
+        return plan;
+    }
+
+    /**
+     * 注册带跨类状态门控的跳板分发方法：
+     * 仅当 2 个 StateHub 字段均等于约定真值时才转发到真实目标方法，
+     * 假分支写入 OpaqueRuntimeState.SINK 副作用并返回类型安全默认值。
+     */
+    public IndirectCallPlan registerStateGatedTrampoline(
+            MethodReference target,
+            Opcode invokeOpcode,
+            DeterministicRandom rng
+    ) {
+        boolean isStatic = invokeOpcode == Opcode.INVOKE_STATIC || invokeOpcode == Opcode.INVOKE_STATIC_RANGE;
+        String cacheKey = "gated|" + invokeOpcode.name + "|" + target.getDefiningClass() + "->" + target.getName()
+                + target.getParameterTypes() + target.getReturnType();
+        IndirectCallPlan cached = gatedTrampolineCache.get(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+
+        if (trampolineClass == null) {
+            trampolineClass = findOrCreateSyntheticClass(SYNTH_PACKAGE + "CallTrampoline;", "Ljava/lang/Object;");
+        }
+        List<StateFieldSpec> fields = pickDistinctStateFields(2, rng);
+        StateFieldSpec fA = fields.get(0);
+        StateFieldSpec fB = fields.get(1);
+        FieldReference sinkField = ensureOpaqueSinkField();
+
+        List<String> trampolineParams = new ArrayList<>();
+        if (!isStatic) {
+            trampolineParams.add(target.getDefiningClass());
+        }
+        for (CharSequence cs : target.getParameterTypes()) {
+            trampolineParams.add(cs.toString());
+        }
+        String retType = target.getReturnType();
+        int insSize = DexTypeUtils.calculateParameterRegisterCount(true, trampolineParams);
+        // 固定预留 2 个局部槽（v0, v1），既可用于状态校验又可承接 32/64 位返回值
+        int localRegs = 2;
+        int totalRegs = localRegs + insSize;
+        String trampolineName = "gt_" + gatedTrampolineCache.size();
+
+        MethodIR m = new MethodIR(
+                trampolineClass.getType(), trampolineName, trampolineParams, List.of(), retType,
+                AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
+                Set.of(), null, totalRegs, insSize
+        );
+
+        BasicBlock bbCheckA = m.createBasicBlock();
+        bbCheckA.setEntry(true);
+        BasicBlock bbCheckB = m.createBasicBlock();
+        BasicBlock bbRealCall = m.createBasicBlock();
+        BasicBlock bbFakeBranch1 = m.createBasicBlock();
+        BasicBlock bbFakeBranch2 = m.createBasicBlock();
+
+        // if (rA == trueA) -> bbCheckB else -> bbFakeBranch1
+        bbCheckA.addInstruction(InstructionIR.withReference(Opcode.SGET, fA.field(), 0));
+        bbCheckA.addInstruction(InstructionIR.constInt(1, fA.trueValue()));
+        bbCheckA.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbFakeBranch1.getId(), 0, 1));
+
+        // if (rB == trueB) -> bbRealCall else -> bbFakeBranch2
+        bbCheckB.addInstruction(InstructionIR.withReference(Opcode.SGET, fB.field(), 0));
+        bbCheckB.addInstruction(InstructionIR.constInt(1, fB.trueValue()));
+        bbCheckB.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbFakeBranch2.getId(), 0, 1));
+
+        // 真实调用转发分支（任意参数槽 >= 16 或参数 > 5 槽时自动切换 range）
+        boolean needRange = insSize > 5 || totalRegs > 16;
+        Opcode forwardOp = chooseForwardOpcode(invokeOpcode, needRange);
+        InstructionIR call;
+        if (forwardOp.name.endsWith("/range")) {
+            call = new InstructionIR(-1, -1, forwardOp);
+            call.setReference(target);
+            call.setRange(true);
+            call.setRangeStart(localRegs);
+            call.setRangeCount(insSize);
+        } else {
+            int[] argRegs = new int[insSize];
+            for (int i = 0; i < insSize; i++) {
+                argRegs[i] = localRegs + i;
+            }
+            call = InstructionIR.withReference(forwardOp, target, argRegs);
+        }
+
+        if ("V".equals(retType)) {
+            bbRealCall.addInstruction(call);
+            bbRealCall.addInstruction(InstructionIR.simple(Opcode.RETURN_VOID));
+        } else if (DexTypeUtils.isWideType(retType)) {
+            call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_WIDE, 0, -1));
+            bbRealCall.addInstruction(call);
+            bbRealCall.addInstruction(InstructionIR.simple(Opcode.RETURN_WIDE, 0));
+        } else if (DexTypeUtils.isReferenceType(retType)) {
+            call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, 0, -1));
+            bbRealCall.addInstruction(call);
+            bbRealCall.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, 0));
+        } else {
+            call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT, 0, -1));
+            bbRealCall.addInstruction(call);
+            bbRealCall.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+        }
+
+        // 假分支 1 / 2：写入 SINK 副作用并污染另一状态字段，返回类型安全默认值
+        emitTrampolineDecoyReturn(bbFakeBranch1, sinkField, fB, retType, rng);
+        emitTrampolineDecoyReturn(bbFakeBranch2, sinkField, fA, retType, rng);
+
+        trampolineClass.getMethods().add(m);
+        MethodReference ref = new ImmutableMethodReference(
+                trampolineClass.getType(), trampolineName, trampolineParams, retType
+        );
+        IndirectCallPlan plan = new IndirectCallPlan(ref, List.copyOf(fields));
+        gatedTrampolineCache.put(cacheKey, plan);
+        return plan;
+    }
+
+    private ClassIR getOrCreateRouterClass(List<ClassIR> pool, String prefix, int methodIndex) {
+        int bucket = methodIndex / MAX_METHODS_PER_ROUTER_CLASS;
+        while (pool.size() <= bucket) {
+            String classType = SYNTH_PACKAGE + prefix + pool.size() + ";";
+            pool.add(findOrCreateSyntheticClass(classType, "Ljava/lang/Object;"));
+        }
+        return pool.get(bucket);
+    }
+
+    private void emitDecryptStringReturn(BasicBlock bb, MethodReference decryptRef, String plain, DeterministicRandom rng) {
+        int key = rng.nextInt();
+        String enc = CryptoPrimitives.encryptString(plain, key);
+        bb.addInstruction(InstructionIR.withReference(Opcode.CONST_STRING, new ImmutableStringReference(enc), 0));
+        bb.addInstruction(InstructionIR.constInt(1, key));
+        InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, decryptRef, 0, 1);
+        call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, 2, -1));
+        bb.addInstruction(call);
+        bb.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, 2));
+    }
+
+    private void emitDecoyStringReturn(
+            BasicBlock bb,
+            MethodReference decryptRef,
+            FieldReference sinkField,
+            int targetLen,
+            DeterministicRandom rng
+    ) {
+        int len = Math.max(2, Math.min(12, targetLen));
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            sb.append((char) ('a' + rng.nextInt(26)));
+        }
+        bb.addInstruction(InstructionIR.constInt(0, rng.nextInt()));
+        bb.addInstruction(InstructionIR.withReference(Opcode.SPUT, sinkField, 0));
+        emitDecryptStringReturn(bb, decryptRef, sb.toString(), rng);
+    }
+
+    private void emitTrampolineDecoyReturn(
+            BasicBlock bb,
+            FieldReference sinkField,
+            StateFieldSpec decoyField,
+            String retType,
+            DeterministicRandom rng
+    ) {
+        bb.addInstruction(InstructionIR.constInt(0, decoyField.pickFakeValue(rng)));
+        bb.addInstruction(InstructionIR.withReference(Opcode.SPUT, sinkField, 0));
+        if ("V".equals(retType)) {
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_VOID));
+        } else if (DexTypeUtils.isWideType(retType)) {
+            bb.addInstruction(InstructionIR.constWide(0, 0L));
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_WIDE, 0));
+        } else if (DexTypeUtils.isReferenceType(retType)) {
+            bb.addInstruction(InstructionIR.constInt(0, 0));
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, 0));
+        } else {
+            bb.addInstruction(InstructionIR.constInt(0, 0));
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+        }
+    }
+
+    private static int nonZeroRandom(DeterministicRandom rng) {
+        int v = rng.nextInt();
+        return v == 0 ? 0x3A5C7E91 : v;
+    }
+
+    private static int distinctRandom(DeterministicRandom rng, int avoid1, int avoid2) {
+        int v;
+        do {
+            v = rng.nextInt();
+        } while (v == avoid1 || v == avoid2 || v == 0);
+        return v;
     }
 
     private ClassIR findOrCreateSyntheticClass(String classType, String superclass) {

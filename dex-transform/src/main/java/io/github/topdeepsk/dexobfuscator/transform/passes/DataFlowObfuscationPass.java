@@ -22,6 +22,7 @@ import io.github.topdeepsk.dexobfuscator.transform.framework.PassResult;
 import io.github.topdeepsk.dexobfuscator.transform.framework.PreservedAnalyses;
 import io.github.topdeepsk.dexobfuscator.transform.primitives.AffineCodec;
 import io.github.topdeepsk.dexobfuscator.transform.primitives.CryptoPrimitives;
+import io.github.topdeepsk.dexobfuscator.transform.synth.SyntheticInjector;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -86,30 +87,44 @@ public final class DataFlowObfuscationPass implements MethodPass {
                 InstructionIR instr = instrs.get(i);
                 Opcode op = instr.getOpcode();
 
-                // (a) 字符串加密
+                // (a) 字符串加密：高强度模式下优先路由至跨类状态决策树 StringRouter，超限时回退至直连 StringDecryptor
                 if ((op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO)
                         && instr.getReference() instanceof StringReference sr
                         && !sr.getString().isEmpty()
                         && rng.chance(cfg.getProbability())) {
                     int dstReg = instr.getRegisters().get(0);
-                    int key = rng.nextInt();
-                    String encrypted = CryptoPrimitives.encryptString(sr.getString(), key);
-                    int rEnc = methodIR.allocateVirtualRegister(false);
-                    int rKey = methodIR.allocateVirtualRegister(false);
-                    MethodReference decryptRef = context.getSyntheticInjector().ensureStringDecryptor();
+                    SyntheticInjector.IndirectCallPlan strPlan = cfg.getIntensity() >= 2
+                            ? context.getSyntheticInjector().registerIndirectStringConstant(sr.getString(), rng)
+                            : null;
+                    if (strPlan != null) {
+                        int vState = methodIR.allocateVirtualRegister(false);
+                        for (SyntheticInjector.StateFieldSpec spec : strPlan.requiredWrites()) {
+                            rewritten.add(InstructionIR.constInt(vState, spec.trueValue()));
+                            rewritten.add(InstructionIR.withReference(Opcode.SPUT, spec.field(), vState));
+                        }
+                        InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, strPlan.method());
+                        call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, dstReg, -1));
+                        rewritten.add(call);
+                    } else {
+                        int key = rng.nextInt();
+                        String encrypted = CryptoPrimitives.encryptString(sr.getString(), key);
+                        int rEnc = methodIR.allocateVirtualRegister(false);
+                        int rKey = methodIR.allocateVirtualRegister(false);
+                        MethodReference decryptRef = context.getSyntheticInjector().ensureStringDecryptor();
 
-                    rewritten.add(InstructionIR.withReference(
-                            Opcode.CONST_STRING, new ImmutableStringReference(encrypted), rEnc
-                    ));
-                    rewritten.add(InstructionIR.constInt(rKey, key));
-                    InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, decryptRef, rEnc, rKey);
-                    call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, dstReg, -1));
-                    rewritten.add(call);
+                        rewritten.add(InstructionIR.withReference(
+                                Opcode.CONST_STRING, new ImmutableStringReference(encrypted), rEnc
+                        ));
+                        rewritten.add(InstructionIR.constInt(rKey, key));
+                        InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, decryptRef, rEnc, rKey);
+                        call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, dstReg, -1));
+                        rewritten.add(call);
+                    }
                     transformed++;
                     continue;
                 }
 
-                // (b) 32 位非零纯整型常量拆分（严格避开 ZERO/NULL 与浮点常量，仅当所有使用点均明确消费 32 位整型时拆分）
+                // (b) 32 位非零纯整型常量拆分：高强度模式下优先路由至跨类状态决策树 ConstRouter，其余采用算术/异或拆分
                 if ((op == Opcode.CONST_4 || op == Opcode.CONST_16 || op == Opcode.CONST)
                         && instr.getNarrowLiteral() != 0
                         && freshTypes.isStrictlyIntAfter(block.getId(), i, instr.getRegisters().get(0))
@@ -117,22 +132,36 @@ public final class DataFlowObfuscationPass implements MethodPass {
                         && rng.chance(cfg.getProbability())) {
                     int dst = instr.getRegisters().get(0);
                     int val = instr.getNarrowLiteral();
-                    int mask = rng.nextInt();
-                    if (mask == 0) {
-                        mask = 0x5A3C96E1;
-                    }
-                    int t1 = methodIR.allocateVirtualRegister(false);
-                    int t2 = methodIR.allocateVirtualRegister(false);
-                    if (rng.nextBoolean()) {
-                        // val = (val ^ mask) ^ mask
-                        rewritten.add(InstructionIR.constInt(t1, val ^ mask));
-                        rewritten.add(InstructionIR.constInt(t2, mask));
-                        rewritten.add(InstructionIR.simple(Opcode.XOR_INT, dst, t1, t2));
+                    SyntheticInjector.IndirectCallPlan intPlan = cfg.getIntensity() >= 2
+                            ? context.getSyntheticInjector().registerIndirectIntConstant(val, rng)
+                            : null;
+                    if (intPlan != null) {
+                        int vState = methodIR.allocateVirtualRegister(false);
+                        for (SyntheticInjector.StateFieldSpec spec : intPlan.requiredWrites()) {
+                            rewritten.add(InstructionIR.constInt(vState, spec.trueValue()));
+                            rewritten.add(InstructionIR.withReference(Opcode.SPUT, spec.field(), vState));
+                        }
+                        InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, intPlan.method());
+                        call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT, dst, -1));
+                        rewritten.add(call);
                     } else {
-                        // val = (val - mask) + mask
-                        rewritten.add(InstructionIR.constInt(t1, val - mask));
-                        rewritten.add(InstructionIR.constInt(t2, mask));
-                        rewritten.add(InstructionIR.simple(Opcode.ADD_INT, dst, t1, t2));
+                        int mask = rng.nextInt();
+                        if (mask == 0) {
+                            mask = 0x5A3C96E1;
+                        }
+                        int t1 = methodIR.allocateVirtualRegister(false);
+                        int t2 = methodIR.allocateVirtualRegister(false);
+                        if (rng.nextBoolean()) {
+                            // val = (val ^ mask) ^ mask
+                            rewritten.add(InstructionIR.constInt(t1, val ^ mask));
+                            rewritten.add(InstructionIR.constInt(t2, mask));
+                            rewritten.add(InstructionIR.simple(Opcode.XOR_INT, dst, t1, t2));
+                        } else {
+                            // val = (val - mask) + mask
+                            rewritten.add(InstructionIR.constInt(t1, val - mask));
+                            rewritten.add(InstructionIR.constInt(t2, mask));
+                            rewritten.add(InstructionIR.simple(Opcode.ADD_INT, dst, t1, t2));
+                        }
                     }
                     transformed++;
                     continue;

@@ -19,6 +19,7 @@ import io.github.topdeepsk.dexobfuscator.transform.framework.PassContext;
 import io.github.topdeepsk.dexobfuscator.transform.framework.PassResult;
 import io.github.topdeepsk.dexobfuscator.transform.framework.PreservedAnalyses;
 import io.github.topdeepsk.dexobfuscator.transform.primitives.CryptoPrimitives;
+import io.github.topdeepsk.dexobfuscator.transform.synth.SyntheticInjector;
 
 import java.util.List;
 
@@ -125,6 +126,22 @@ public final class MethodCallObfuscationPass implements MethodPass {
                         ));
                         i++;
                     }
+                    transformed++;
+                } else if (cfg.getIntensity() >= 2) {
+                    // 高强度 TRAMPOLINE 模式：写入全局不变量状态字段后再进入带状态门控的跳板分发方法
+                    SyntheticInjector.IndirectCallPlan gated = context.getSyntheticInjector()
+                            .registerStateGatedTrampoline(target, op, rng);
+                    int vState = methodIR.allocateVirtualRegister(false);
+                    int inserted = 0;
+                    for (SyntheticInjector.StateFieldSpec spec : gated.requiredWrites()) {
+                        instrs.add(i + inserted, InstructionIR.constInt(vState, spec.trueValue()));
+                        inserted++;
+                        instrs.add(i + inserted, InstructionIR.withReference(Opcode.SPUT, spec.field(), vState));
+                        inserted++;
+                    }
+                    i += inserted;
+                    instr.setOpcode(instr.isRange() ? Opcode.INVOKE_STATIC_RANGE : Opcode.INVOKE_STATIC);
+                    instr.setReference(gated.method());
                     transformed++;
                 } else {
                     // TRAMPOLINE 模式：重定向到中心跳板分发类的 public static 转发方法
