@@ -96,8 +96,8 @@ public final class OpaquePredicatePass implements MethodPass {
                 continue;
             }
 
-            // 查找该切分点处可用的纯 int 寄存器作为不透明谓词种子（若无则传 -1 使用合成静态字段）
-            int seedReg = findStrictIntRegister(typeRes.getPreInstructionTypes(block.getId(), splitIdx));
+            // 仅选用入口必已初始化的纯 int 参数寄存器作为种子；否则传 -1 使用合成静态字段，避免读取仅在部分路径定义的寄存器触发 ART Undefined 错误
+            int seedReg = findStrictIntParamRegister(method, typeRes.getPreInstructionTypes(block.getId(), splitIdx));
 
             // 构造真实后继块 realContBlock 与虚假干扰块 decoyBlock
             BasicBlock realCont = method.createBasicBlock();
@@ -160,14 +160,16 @@ public final class OpaquePredicatePass implements MethodPass {
         }
     }
 
-    private int findStrictIntRegister(TypeEnvironment env) {
+    private int findStrictIntParamRegister(MethodIR method, TypeEnvironment env) {
         if (env == null) {
             return -1;
         }
-        for (int r = 0; r < env.size(); r++) {
-            TypeState st = env.get(r);
-            if (st != null && st.isStrictlyPrimitiveInt()) {
-                return r;
+        for (int r : method.getParameterRegisters()) {
+            if (r >= 0 && r < env.size()) {
+                TypeState st = env.get(r);
+                if (st != null && st.isStrictlyPrimitiveInt()) {
+                    return r;
+                }
             }
         }
         return -1;

@@ -46,9 +46,11 @@ public final class InstructionLegalizer {
         upgradeDirectOpcodes(method);
 
         // 第二步：检查是否仍存在超出格式位宽上限的寄存器操作数（例如 v16+ 出现在 4-bit 指令或 v256+ 出现在 8-bit 指令）
+        // 一旦需要上移腾出低位中转槽，至少预留 6 槽（覆盖 Dalvik 任意单条非 range 指令最大操作数宽度），
+        // 防止上移后原本 <=15 的 5 参 invoke 被推入 >15 从而越界覆写低位槽之后的真实寄存器。
         int requiredLowScratch = computeRequiredLowScratchSlots(method);
         if (requiredLowScratch > 0) {
-            rewriteHighRegisterOperandsWithLowScratch(method, requiredLowScratch);
+            rewriteHighRegisterOperandsWithLowScratch(method, Math.max(requiredLowScratch, 6));
         }
 
         // 第三步：超长方法分支合法化（goto/16、goto/32 及 if-* 条件反转长跳板）

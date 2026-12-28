@@ -108,8 +108,7 @@ public final class RegisterObfuscationPass implements MethodPass {
             changes += shufflable.size();
         }
 
-        // 3. 在安全块边界的死寄存器槽位注入无害干扰写入（若无现有死槽位，则分配一个独立死槽）
-        LivenessAnalyzer.LivenessResult liveness = context.getAnalysisManager().getLiveness(method);
+        // 3. 在安全块边界分配独立死寄存器槽位注入无害干扰写入（绝不覆写原有活跃或异常可达寄存器）
         int junkCount = 0;
         int maxJunk = Math.max(1, opt.getIntensity());
         int dedicatedJunkReg = -1;
@@ -122,26 +121,14 @@ public final class RegisterObfuscationPass implements MethodPass {
             if (block.getInstructions().isEmpty() || safeStart >= block.getInstructions().size()) {
                 continue;
             }
-            // 在块安全起始处查找死局部寄存器
-            BitSet liveAtStart = liveness.getInstructionLiveIn(block.getId(), safeStart);
-            int deadReg = -1;
-            for (int r = 0; r < firstParam; r++) {
-                if (!pinnedLocals.contains(r) && !liveAtStart.get(r)) {
-                    deadReg = r;
-                    break;
-                }
+            if (dedicatedJunkReg < 0) {
+                dedicatedJunkReg = method.allocateVirtualRegister(false);
             }
-            if (deadReg < 0) {
-                if (dedicatedJunkReg < 0) {
-                    dedicatedJunkReg = method.allocateVirtualRegister(false);
-                }
-                deadReg = dedicatedJunkReg;
-            }
-            // 注入无害常量加载 + 自异或/搬移干扰
+            // 注入无害常量加载 + 自搬移干扰（仅写入新分配的独立死槽）
             int val = rng.nextInt(1000) + 1;
             List<InstructionIR> junk = List.of(
-                    InstructionIR.constInt(deadReg, val),
-                    InstructionIR.simple(Opcode.MOVE, deadReg, deadReg)
+                    InstructionIR.constInt(dedicatedJunkReg, val),
+                    InstructionIR.simple(Opcode.MOVE, dedicatedJunkReg, dedicatedJunkReg)
             );
             block.getInstructions().addAll(safeStart, junk);
             junkCount++;
