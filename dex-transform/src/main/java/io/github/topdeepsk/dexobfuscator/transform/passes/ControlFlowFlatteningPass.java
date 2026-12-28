@@ -285,10 +285,13 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             }
         }
 
-        // (c) 关键 ART 校验规则：每个会跳回 dispatcher 的原始块出口（blockOut）都会与 dispatcher 合流，
-        //     即使某局部寄存器在该块出口已死，若该块曾将其覆写为不兼容类型（如 int 污染 Reference，或不同具体类合流成 Object），
+        // (c) 关键 ART 校验规则：每个会跳回 dispatcher 的块（含普通块与跳回状态机的 catchHandler 块）出口（blockOut）都会与 dispatcher 合流，
+        //     即使某局部寄存器在该块出口已死，若该块曾将其覆写为不兼容类型或未初始化引用，
         //     ART 静态验证器仍会将其合流进 dispatcher 并污染后续块的寄存器类型！必须逐块校验 blockOut 兼容性。
-        for (BasicBlock b : originalBlocks) {
+        List<BasicBlock> dispatcherSources = new ArrayList<>(originalBlocks.size() + catchBlocks.size());
+        dispatcherSources.addAll(originalBlocks);
+        dispatcherSources.addAll(catchBlocks);
+        for (BasicBlock b : dispatcherSources) {
             if (!transitionsToDispatcher(b, fallThroughMap, blockToState)) {
                 continue;
             }
@@ -306,7 +309,7 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 if (outSt == null || outSt.getKind() == TypeState.Kind.UNKNOWN) {
                     continue;
                 }
-                if (mergeStrictForDispatcher(required, outSt) == null) {
+                if (outSt.isUninitialized() || mergeStrictForDispatcher(required, outSt) == null) {
                     return PassResult.unchanged();
                 }
                 // 宽寄存器还必须校验高半槽 r+1，防止其他块用 32 位整型污染宽寄存器高半槽导致 ART 报 Long(Low)/Integer
@@ -317,6 +320,50 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                                 ? TypeState.Kind.LONG_HI : TypeState.Kind.DOUBLE_HI;
                         if (outStHi.getKind() != expectedHi) {
                             return PassResult.unchanged();
+                        }
+                    }
+                }
+            }
+        }
+
+        // (d) 关键 ART 校验规则：若 try 保护块内存在 new-instance 写入跨分发器存活寄存器 r（regsNeedingInit），
+        //     且对应 catchHandler 会跳回 dispatcher，则 <init> 抛出异常时异常边会携带 Uninitialized(r) 进入 catchHandler
+        //     并合流回 dispatcher，导致 ART 将 r 判定为 Conflict。检测到此类模式时安全跳过平坦化。
+        if (!catchBlocks.isEmpty() && !method.getTryRegions().isEmpty()) {
+            Set<Integer> catchToDispatcherIds = new HashSet<>();
+            for (BasicBlock cb : catchBlocks) {
+                if (transitionsToDispatcher(cb, fallThroughMap, blockToState)) {
+                    catchToDispatcherIds.add(cb.getId());
+                }
+            }
+            if (!catchToDispatcherIds.isEmpty()) {
+                Map<Integer, BasicBlock> blockById = new HashMap<>();
+                for (BasicBlock b : allOrder) {
+                    blockById.put(b.getId(), b);
+                }
+                for (io.github.topdeepsk.dexobfuscator.ir.model.TryRegion tr : method.getTryRegions()) {
+                    boolean handlerJumpsToDisp = false;
+                    for (io.github.topdeepsk.dexobfuscator.ir.model.CatchHandler ch : tr.getHandlers()) {
+                        if (catchToDispatcherIds.contains(ch.getHandlerBlockId())) {
+                            handlerJumpsToDisp = true;
+                            break;
+                        }
+                    }
+                    if (!handlerJumpsToDisp) {
+                        continue;
+                    }
+                    for (int protId : tr.getProtectedBlockIds()) {
+                        BasicBlock pb = blockById.get(protId);
+                        if (pb == null) {
+                            continue;
+                        }
+                        for (InstructionIR ins : pb.getInstructions()) {
+                            if (ins.getOpcode() == Opcode.NEW_INSTANCE && !ins.getRegisters().isEmpty()) {
+                                int dst = ins.getRegisters().get(0);
+                                if (regsNeedingInit.containsKey(dst)) {
+                                    return PassResult.unchanged();
+                                }
+                            }
                         }
                     }
                 }
