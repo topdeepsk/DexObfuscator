@@ -29,6 +29,8 @@ import io.github.topdeepsk.dexobfuscator.ir.model.MethodIR;
 import io.github.topdeepsk.dexobfuscator.transform.primitives.CryptoPrimitives;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,17 +49,33 @@ import java.util.Set;
  */
 public final class SyntheticInjector {
 
-    public static final String SYNTH_PACKAGE = "Lio/github/topdeepsk/dexobfuscator/synth/";
+    private static final Set<String> JAVA_KEYWORDS = Set.of(
+            "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const",
+            "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally", "float",
+            "for", "goto", "if", "implements", "import", "instanceof", "int", "interface", "long", "native",
+            "new", "package", "private", "protected", "public", "return", "short", "static", "strictfp",
+            "super", "switch", "synchronized", "this", "throw", "throws", "transient", "try", "void",
+            "volatile", "while", "true", "false", "null", "var", "yield", "record", "sealed", "permits"
+    );
+
+    private static final Set<String> RESERVED_TOP_PACKAGES = Set.of(
+            "java", "javax", "android", "androidx", "kotlin", "kotlinx", "dalvik", "sun", "com", "org", "io", "net"
+    );
 
     private final ApplicationIR application;
     private final ObfuscationConfig config;
     private final DeterministicRandom random;
+    private final String synthPackagePrefix;
+    private final Set<String> usedClassNames = new HashSet<>();
+    private final Map<String, Set<String>> usedMemberNamesByClass = new HashMap<>();
 
     private MethodReference stringDecryptMethod;
     private String stacklessExceptionType;
     private FieldReference stacklessExceptionInstanceField;
+    private String opaqueStateClassType;
     private FieldReference opaqueStateField;
     private FieldReference opaqueSinkField;
+    private String stateHubClassType;
     private ClassIR trampolineClass;
     private final Map<String, MethodReference> trampolineCache = new LinkedHashMap<>();
     private final Map<String, IndirectCallPlan> gatedTrampolineCache = new LinkedHashMap<>();
@@ -150,6 +168,27 @@ public final class SyntheticInjector {
         this.application = application;
         this.config = config;
         this.random = random;
+        this.synthPackagePrefix = generateRandomPackagePrefix();
+    }
+
+    /**
+     * 返回本次混淆运行确定性随机生成的合成类 DEX 包前缀（如 {@code Lvkp/qzm/}）。
+     */
+    public String getSyntheticPackagePrefix() {
+        return synthPackagePrefix;
+    }
+
+    /**
+     * 判断指定类是否为合成基础设施类（异常信号类、不透明状态类、跨类状态池类），
+     * 这些类在合成类自混淆阶段跳过以避免类初始化死锁或递归自抛。
+     */
+    public boolean isSyntheticInfrastructureClass(String classType) {
+        if (classType == null) {
+            return false;
+        }
+        return classType.equals(stacklessExceptionType)
+                || classType.equals(opaqueStateClassType)
+                || classType.equals(stateHubClassType);
     }
 
     /**
@@ -160,14 +199,15 @@ public final class SyntheticInjector {
         if (stringDecryptMethod != null) {
             return stringDecryptMethod;
         }
-        String classType = SYNTH_PACKAGE + "StringDecryptor;";
+        String classType = nextRandomClassType();
         ClassIR cls = findOrCreateSyntheticClass(classType, "Ljava/lang/Object;");
 
-        // public static String d(String p0, int p1)
+        // public static String <rand>(String p0, int p1)
         // 局部变量：v0=char[], v1=len, v2=i, v3=charVal, v4=mask, v5=step(31)/const, p0=v6(encoded), p1=v7(key)
         List<String> paramTypes = List.of("Ljava/lang/String;", "I");
+        String methodName = nextRandomMemberName(classType);
         MethodIR decrypt = new MethodIR(
-                classType, "d", paramTypes, List.of(), "Ljava/lang/String;",
+                classType, methodName, paramTypes, List.of(), "Ljava/lang/String;",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
                 Set.of(), null, 8, 2
         );
@@ -233,7 +273,7 @@ public final class SyntheticInjector {
         bbExit.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, vCurChar));
 
         cls.getMethods().add(decrypt);
-        stringDecryptMethod = new ImmutableMethodReference(classType, "d", paramTypes, "Ljava/lang/String;");
+        stringDecryptMethod = new ImmutableMethodReference(classType, methodName, paramTypes, "Ljava/lang/String;");
         return stringDecryptMethod;
     }
 
@@ -244,16 +284,17 @@ public final class SyntheticInjector {
         if (stacklessExceptionInstanceField != null) {
             return stacklessExceptionInstanceField;
         }
-        String classType = SYNTH_PACKAGE + "ControlFlowSignal;";
+        String classType = nextRandomClassType();
         ClassIR cls = findOrCreateSyntheticClass(classType, "Ljava/lang/RuntimeException;");
 
+        String instanceFieldName = nextRandomMemberName(classType);
         Field instanceField = new ImmutableField(
-                classType, "INSTANCE", classType,
+                classType, instanceFieldName, classType,
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue() | AccessFlags.FINAL.getValue(),
                 null, Set.of(), Set.of()
         );
         cls.getFields().add(instanceField);
-        FieldReference fieldRef = new ImmutableFieldReference(classType, "INSTANCE", classType);
+        FieldReference fieldRef = new ImmutableFieldReference(classType, instanceFieldName, classType);
 
         // <init>()V -> super.<init>()
         MethodIR ctor = new MethodIR(
@@ -317,24 +358,27 @@ public final class SyntheticInjector {
         if (opaqueStateField != null) {
             return opaqueStateField;
         }
-        String classType = SYNTH_PACKAGE + "OpaqueRuntimeState;";
+        String classType = nextRandomClassType();
+        opaqueStateClassType = classType;
         ClassIR cls = findOrCreateSyntheticClass(classType, "Ljava/lang/Object;");
 
+        String stateFieldName = nextRandomMemberName(classType);
         Field stateField = new ImmutableField(
-                classType, "S0", "I",
+                classType, stateFieldName, "I",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
                 null, Set.of(), Set.of()
         );
         cls.getFields().add(stateField);
-        FieldReference fieldRef = new ImmutableFieldReference(classType, "S0", "I");
+        FieldReference fieldRef = new ImmutableFieldReference(classType, stateFieldName, "I");
 
+        String sinkFieldName = nextRandomMemberName(classType);
         Field sinkField = new ImmutableField(
-                classType, "SINK", "I",
+                classType, sinkFieldName, "I",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
                 null, Set.of(), Set.of()
         );
         cls.getFields().add(sinkField);
-        opaqueSinkField = new ImmutableFieldReference(classType, "SINK", "I");
+        opaqueSinkField = new ImmutableFieldReference(classType, sinkFieldName, "I");
 
         // <clinit>()V: int a = rand1; int b = a + 1; S0 = a * b; （必为偶数）
         MethodIR clinit = new MethodIR(
@@ -381,7 +425,7 @@ public final class SyntheticInjector {
         }
 
         if (trampolineClass == null) {
-            trampolineClass = findOrCreateSyntheticClass(SYNTH_PACKAGE + "CallTrampoline;", "Ljava/lang/Object;");
+            trampolineClass = findOrCreateSyntheticClass(nextRandomClassType(), "Ljava/lang/Object;");
         }
 
         List<String> trampolineParams = new ArrayList<>();
@@ -395,7 +439,7 @@ public final class SyntheticInjector {
         int insSize = DexTypeUtils.calculateParameterRegisterCount(true, trampolineParams);
         int localRegs = "V".equals(retType) ? 0 : (DexTypeUtils.isWideType(retType) ? 2 : 1);
         int totalRegs = localRegs + insSize;
-        String trampolineName = "t_" + trampolineCache.size();
+        String trampolineName = nextRandomMemberName(trampolineClass.getType());
 
         MethodIR m = new MethodIR(
                 trampolineClass.getType(), trampolineName, trampolineParams, List.of(), retType,
@@ -456,13 +500,14 @@ public final class SyntheticInjector {
             return reflectionProxyMethod;
         }
         MethodReference decryptRef = ensureStringDecryptor();
-        String classType = SYNTH_PACKAGE + "ReflectProxy;";
+        String classType = nextRandomClassType();
         ClassIR cls = findOrCreateSyntheticClass(classType, "Ljava/lang/Object;");
 
         List<String> paramTypes = List.of("Ljava/lang/String;", "Ljava/lang/String;", "I", "Ljava/lang/Object;");
+        String proxyMethodName = nextRandomMemberName(classType);
         // v0=clsName, v1=methodName, v2=Class, v3=Method, v4=emptyClassArray, v5=emptyObjArray, p0=v6..p3=v9
         MethodIR proxy = new MethodIR(
-                classType, "invoke", paramTypes, List.of(), "Ljava/lang/Object;",
+                classType, proxyMethodName, paramTypes, List.of(), "Ljava/lang/Object;",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
                 Set.of(), null, 10, 4
         );
@@ -526,7 +571,7 @@ public final class SyntheticInjector {
         bb.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, 0));
 
         cls.getMethods().add(proxy);
-        reflectionProxyMethod = new ImmutableMethodReference(classType, "invoke", paramTypes, "Ljava/lang/Object;");
+        reflectionProxyMethod = new ImmutableMethodReference(classType, proxyMethodName, paramTypes, "Ljava/lang/Object;");
         return reflectionProxyMethod;
     }
 
@@ -549,7 +594,8 @@ public final class SyntheticInjector {
         ImmutableMethodHandleReference handle = new ImmutableMethodHandleReference(
                 MethodHandleType.INVOKE_STATIC, bsm
         );
-        String callSiteName = "cs_" + (callSiteCounter++);
+        String callSiteName = nextRandomMemberName("$callsite");
+        callSiteCounter++;
         return new ImmutableCallSiteReference(
                 callSiteName,
                 handle,
@@ -566,7 +612,7 @@ public final class SyntheticInjector {
         if (bootstrapMethodRef != null) {
             return bootstrapMethodRef;
         }
-        String classType = SYNTH_PACKAGE + "CallSiteBootstrap;";
+        String classType = nextRandomClassType();
         ClassIR cls = findOrCreateSyntheticClass(classType, "Ljava/lang/Object;");
         List<String> params = List.of(
                 "Ljava/lang/invoke/MethodHandles$Lookup;",
@@ -575,9 +621,10 @@ public final class SyntheticInjector {
                 "Ljava/lang/String;",
                 "Ljava/lang/String;"
         );
+        String bsmMethodName = nextRandomMemberName(classType);
         // p0=lookup(v3), p1=name(v4), p2=methodType(v5), p3=className(v6), p4=methodName(v7)
         MethodIR bsm = new MethodIR(
-                classType, "bootstrap", params, List.of(), "Ljava/lang/invoke/CallSite;",
+                classType, bsmMethodName, params, List.of(), "Ljava/lang/invoke/CallSite;",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
                 Set.of(), null, 8, 5
         );
@@ -619,12 +666,12 @@ public final class SyntheticInjector {
         bb.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, 2));
 
         cls.getMethods().add(bsm);
-        bootstrapMethodRef = new ImmutableMethodReference(classType, "bootstrap", params, "Ljava/lang/invoke/CallSite;");
+        bootstrapMethodRef = new ImmutableMethodReference(classType, bsmMethodName, params, "Ljava/lang/invoke/CallSite;");
         return bootstrapMethodRef;
     }
 
     /**
-     * 按需注入跨类状态字段池类 StateHub（含 24 个静态 int 字段 r0..r23）。
+     * 按需注入跨类状态字段池类（含 24 个随机命名的静态 int 字段）。
      * 每个字段在全局真实路径上绑定唯一不变量 trueValue，在 <clinit> 中刻意初始化为假分支值 fakeValue1，
      * 并在全应用不可达假分支中被随机写入 fakeValue1/fakeValue2，彻底破坏跨类常量传播。
      */
@@ -632,7 +679,8 @@ public final class SyntheticInjector {
         if (!stateFieldSpecs.isEmpty()) {
             return stateFieldSpecs;
         }
-        String classType = SYNTH_PACKAGE + "StateHub;";
+        String classType = nextRandomClassType();
+        stateHubClassType = classType;
         ClassIR cls = findOrCreateSyntheticClass(classType, "Ljava/lang/Object;");
 
         MethodIR clinit = new MethodIR(
@@ -644,7 +692,7 @@ public final class SyntheticInjector {
         bb.setEntry(true);
 
         for (int i = 0; i < STATE_FIELD_COUNT; i++) {
-            String fieldName = "r" + i;
+            String fieldName = nextRandomMemberName(classType);
             cls.getFields().add(new ImmutableField(
                     classType, fieldName, "I",
                     AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
@@ -709,8 +757,8 @@ public final class SyntheticInjector {
         StateFieldSpec fC = fields.get(2);
 
         int idx = indirectIntCache.size();
-        ClassIR routerCls = getOrCreateRouterClass(constRouterClasses, "ConstRouter", idx);
-        String methodName = "c_" + idx;
+        ClassIR routerCls = getOrCreateRouterClass(constRouterClasses, idx);
+        String methodName = nextRandomMemberName(routerCls.getType());
         MethodIR m = new MethodIR(
                 routerCls.getType(), methodName, List.of(), List.of(), "I",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
@@ -800,8 +848,8 @@ public final class SyntheticInjector {
         StateFieldSpec fC = fields.get(2);
 
         int idx = indirectStringCache.size();
-        ClassIR routerCls = getOrCreateRouterClass(stringRouterClasses, "StringRouter", idx);
-        String methodName = "s_" + idx;
+        ClassIR routerCls = getOrCreateRouterClass(stringRouterClasses, idx);
+        String methodName = nextRandomMemberName(routerCls.getType());
         MethodIR m = new MethodIR(
                 routerCls.getType(), methodName, List.of(), List.of(), "Ljava/lang/String;",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
@@ -871,7 +919,7 @@ public final class SyntheticInjector {
         }
 
         if (trampolineClass == null) {
-            trampolineClass = findOrCreateSyntheticClass(SYNTH_PACKAGE + "CallTrampoline;", "Ljava/lang/Object;");
+            trampolineClass = findOrCreateSyntheticClass(nextRandomClassType(), "Ljava/lang/Object;");
         }
         List<StateFieldSpec> fields = pickDistinctStateFields(2, rng);
         StateFieldSpec fA = fields.get(0);
@@ -890,7 +938,7 @@ public final class SyntheticInjector {
         // 固定预留 2 个局部槽（v0, v1），既可用于状态校验又可承接 32/64 位返回值
         int localRegs = 2;
         int totalRegs = localRegs + insSize;
-        String trampolineName = "gt_" + gatedTrampolineCache.size();
+        String trampolineName = nextRandomMemberName(trampolineClass.getType());
 
         MethodIR m = new MethodIR(
                 trampolineClass.getType(), trampolineName, trampolineParams, List.of(), retType,
@@ -1003,7 +1051,8 @@ public final class SyntheticInjector {
             List<StateFieldSpec> gateFields = pickDistinctStateFieldsExcluding(2, current.requiredWrites(), rng);
             StateFieldSpec fA = gateFields.get(0);
             StateFieldSpec fB = gateFields.get(1);
-            String relayName = "rl_" + (relayMethodCounter++);
+            String relayName = nextRandomMemberName(relayCls.getType());
+            relayMethodCounter++;
 
             MethodIR m = new MethodIR(
                     relayCls.getType(), relayName, paramTypes, List.of(), retType,
@@ -1078,7 +1127,7 @@ public final class SyntheticInjector {
         // 维持至少 4 个轮转中转类，相邻两跳绝不落在同一类，且每类方法数受 MAX_METHODS_PER_RELAY_CLASS 约束
         int minPool = 4;
         while (callRelayClasses.size() < minPool) {
-            String t = SYNTH_PACKAGE + "CallRelay" + callRelayClasses.size() + ";";
+            String t = nextRandomClassType();
             callRelayClasses.add(findOrCreateSyntheticClass(t, "Ljava/lang/Object;"));
         }
         int start = relayMethodCounter % callRelayClasses.size();
@@ -1089,7 +1138,7 @@ public final class SyntheticInjector {
                 return candidate;
             }
         }
-        String t = SYNTH_PACKAGE + "CallRelay" + callRelayClasses.size() + ";";
+        String t = nextRandomClassType();
         ClassIR created = findOrCreateSyntheticClass(t, "Ljava/lang/Object;");
         callRelayClasses.add(created);
         return created;
@@ -1113,10 +1162,10 @@ public final class SyntheticInjector {
         return picked;
     }
 
-    private ClassIR getOrCreateRouterClass(List<ClassIR> pool, String prefix, int methodIndex) {
+    private ClassIR getOrCreateRouterClass(List<ClassIR> pool, int methodIndex) {
         int bucket = methodIndex / MAX_METHODS_PER_ROUTER_CLASS;
         while (pool.size() <= bucket) {
-            String classType = SYNTH_PACKAGE + prefix + pool.size() + ";";
+            String classType = nextRandomClassType();
             pool.add(findOrCreateSyntheticClass(classType, "Ljava/lang/Object;"));
         }
         return pool.get(bucket);
@@ -1224,23 +1273,24 @@ public final class SyntheticInjector {
                 return last;
             }
         }
-        int shardIdx = vaultShards.size();
-        String classType = SYNTH_PACKAGE + "StringVault" + shardIdx + ";";
+        String classType = nextRandomClassType();
         ClassIR cls = findOrCreateSyntheticClass(classType, "Ljava/lang/Object;");
 
+        String dataFieldName = nextRandomMemberName(classType);
         cls.getFields().add(new ImmutableField(
-                classType, "DATA", "[S",
+                classType, dataFieldName, "[S",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue() | AccessFlags.FINAL.getValue(),
                 null, Set.of(), Set.of()
         ));
-        FieldReference dataField = new ImmutableFieldReference(classType, "DATA", "[S");
+        FieldReference dataField = new ImmutableFieldReference(classType, dataFieldName, "[S");
 
+        String cacheFieldName = nextRandomMemberName(classType);
         cls.getFields().add(new ImmutableField(
-                classType, "CACHE", "[Ljava/lang/String;",
+                classType, cacheFieldName, "[Ljava/lang/String;",
                 AccessFlags.PRIVATE.getValue() | AccessFlags.STATIC.getValue() | AccessFlags.FINAL.getValue(),
                 null, Set.of(), Set.of()
         ));
-        FieldReference cacheField = new ImmutableFieldReference(classType, "CACHE", "[Ljava/lang/String;");
+        FieldReference cacheField = new ImmutableFieldReference(classType, cacheFieldName, "[Ljava/lang/String;");
 
         // <clinit>()V: DATA = new short[N]; fill-array-data; CACHE = new String[M];
         MethodIR clinit = new MethodIR(
@@ -1293,12 +1343,7 @@ public final class SyntheticInjector {
         StateFieldSpec fKey = fields.get(2);
         int guardConst = nonZeroRandom(rng) & 0x3FFFF;
 
-        String methodName = switch (variant) {
-            case 0 -> "a";
-            case 1 -> "b";
-            case 2 -> "c";
-            default -> "d";
-        };
+        String methodName = nextRandomMemberName(cls.getType());
         List<String> paramTypes = (variant < 2)
                 ? List.of("I", "I", "I")
                 : List.of("I", "I", "I", "I");
@@ -1576,6 +1621,68 @@ public final class SyntheticInjector {
         created.setSynthetic(true);
         application.addClass(created);
         return created;
+    }
+
+    private String generateRandomPackagePrefix() {
+        String seg1;
+        do {
+            seg1 = randomLowerSegment(3 + random.nextInt(3));
+        } while (JAVA_KEYWORDS.contains(seg1) || RESERVED_TOP_PACKAGES.contains(seg1));
+        String seg2;
+        do {
+            seg2 = randomLowerSegment(3 + random.nextInt(3));
+        } while (JAVA_KEYWORDS.contains(seg2) || seg2.equals(seg1));
+        return "L" + seg1 + "/" + seg2 + "/";
+    }
+
+    private String nextRandomClassType() {
+        final String upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        final String alnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        while (true) {
+            int len = 3 + random.nextInt(4);
+            StringBuilder sb = new StringBuilder(len);
+            sb.append(upper.charAt(random.nextInt(upper.length())));
+            for (int i = 1; i < len; i++) {
+                sb.append(alnum.charAt(random.nextInt(alnum.length())));
+            }
+            String simpleName = sb.toString();
+            if (JAVA_KEYWORDS.contains(simpleName)) {
+                continue;
+            }
+            String descriptor = synthPackagePrefix + simpleName + ";";
+            if (usedClassNames.add(descriptor) && application.findClass(descriptor) == null) {
+                return descriptor;
+            }
+        }
+    }
+
+    private String nextRandomMemberName(String classKey) {
+        final String lower = "abcdefghijklmnopqrstuvwxyz";
+        final String alnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        Set<String> used = usedMemberNamesByClass.computeIfAbsent(classKey, k -> new HashSet<>());
+        while (true) {
+            int len = 3 + random.nextInt(3);
+            StringBuilder sb = new StringBuilder(len);
+            sb.append(lower.charAt(random.nextInt(lower.length())));
+            for (int i = 1; i < len; i++) {
+                sb.append(alnum.charAt(random.nextInt(alnum.length())));
+            }
+            String name = sb.toString();
+            if (JAVA_KEYWORDS.contains(name) || "fillInStackTrace".equals(name)) {
+                continue;
+            }
+            if (used.add(name)) {
+                return name;
+            }
+        }
+    }
+
+    private String randomLowerSegment(int length) {
+        StringBuilder sb = new StringBuilder(length);
+        for (int i = 0; i < length; i++) {
+            sb.append((char) ('a' + random.nextInt(26)));
+        }
+        return sb.toString();
     }
 
     private static Opcode chooseForwardOpcode(Opcode original, boolean useRange) {

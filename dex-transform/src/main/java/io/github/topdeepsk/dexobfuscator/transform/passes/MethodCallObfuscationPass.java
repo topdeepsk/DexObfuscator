@@ -194,7 +194,7 @@ public final class MethodCallObfuscationPass implements MethodPass {
 
     private static boolean isSafeTarget(MethodReference target, ClassIR currentClass, PassContext context) {
         String owner = target.getDefiningClass();
-        if (owner.startsWith("Lio/github/topdeepsk/dexobfuscator/synth/")) {
+        if (owner.startsWith(context.getSyntheticInjector().getSyntheticPackagePrefix())) {
             return false;
         }
         if ("<init>".equals(target.getName()) || "<clinit>".equals(target.getName())) {

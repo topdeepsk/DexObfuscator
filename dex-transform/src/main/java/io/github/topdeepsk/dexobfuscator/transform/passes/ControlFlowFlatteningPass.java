@@ -327,10 +327,12 @@ public final class ControlFlowFlatteningPass implements MethodPass {
         int stateReg = method.allocateVirtualRegister(false);
         int keyReg = method.allocateVirtualRegister(false);
         boolean dynamicStateUpdate = intensity >= 2;
-        boolean nestedDispatch = intensity >= 2 && originalBlocks.size() >= 4;
+        int nestedThreshold = context.isSyntheticSelfObfuscationMode() ? 9 : 4;
+        boolean nestedDispatch = intensity >= 2 && originalBlocks.size() >= nestedThreshold;
         int outerReg = nestedDispatch ? method.allocateVirtualRegister(false) : -1;
+        boolean coupleStateHub = nestedDispatch && !context.isSyntheticSelfObfuscationMode();
         io.github.topdeepsk.dexobfuscator.transform.synth.SyntheticInjector.StateFieldSpec hubField =
-                nestedDispatch ? context.getSyntheticInjector().pickRandomStateField(rng) : null;
+                coupleStateHub ? context.getSyntheticInjector().pickRandomStateField(rng) : null;
 
         BasicBlock prologue;
         if (paramCopyBlock != null) {
@@ -394,9 +396,11 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 blockToOuterState.put(b.getId(), groupOuterKeys[g]);
             }
 
-            // 序言写入 StateHub 真值，初始化外层与内层双状态寄存器
-            prologue.addInstruction(InstructionIR.constInt(keyReg, hubField.trueValue()));
-            prologue.addInstruction(InstructionIR.withReference(Opcode.SPUT, hubField.field(), keyReg));
+            // 序言写入 StateHub 真值（合成类自混淆模式跳过 StateHub 写入），初始化外层与内层双状态寄存器
+            if (hubField != null) {
+                prologue.addInstruction(InstructionIR.constInt(keyReg, hubField.trueValue()));
+                prologue.addInstruction(InstructionIR.withReference(Opcode.SPUT, hubField.field(), keyReg));
+            }
             prologue.addInstruction(InstructionIR.constInt(outerReg, blockToOuterState.get(entryBlock.getId())));
             prologue.addInstruction(InstructionIR.constInt(stateReg, blockToState.get(entryBlock.getId())));
             prologue.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
@@ -781,13 +785,17 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             boolean dynamicUpdate,
             DeterministicRandom rng
     ) {
-        if (outerReg >= 0 && hubField != null) {
-            // 外层状态转移强耦合 StateHub 真值：outerReg = (outerReg ^ StateHub.f) ^ (curOuter ^ targetOuter ^ trueVal)
-            targetInstrs.add(InstructionIR.withReference(Opcode.SGET, hubField.field(), keyReg));
-            targetInstrs.add(InstructionIR.simple(Opcode.XOR_INT, outerReg, outerReg, keyReg));
-            int deltaOuter = curOuter ^ targetOuter ^ hubField.trueValue();
-            targetInstrs.add(InstructionIR.constInt(keyReg, deltaOuter));
-            targetInstrs.add(InstructionIR.simple(Opcode.XOR_INT, outerReg, outerReg, keyReg));
+        if (outerReg >= 0) {
+            if (hubField != null) {
+                // 外层状态转移强耦合 StateHub 真值：outerReg = (outerReg ^ StateHub.f) ^ (curOuter ^ targetOuter ^ trueVal)
+                targetInstrs.add(InstructionIR.withReference(Opcode.SGET, hubField.field(), keyReg));
+                targetInstrs.add(InstructionIR.simple(Opcode.XOR_INT, outerReg, outerReg, keyReg));
+                int deltaOuter = curOuter ^ targetOuter ^ hubField.trueValue();
+                targetInstrs.add(InstructionIR.constInt(keyReg, deltaOuter));
+                targetInstrs.add(InstructionIR.simple(Opcode.XOR_INT, outerReg, outerReg, keyReg));
+            } else {
+                emitStateTransition(targetInstrs, outerReg, keyReg, curOuter, targetOuter, dynamicUpdate, rng);
+            }
         }
         emitStateTransition(targetInstrs, stateReg, keyReg, curInner, targetInner, dynamicUpdate, rng);
     }

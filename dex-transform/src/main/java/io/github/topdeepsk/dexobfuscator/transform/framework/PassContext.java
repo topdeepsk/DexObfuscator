@@ -23,6 +23,7 @@ public final class PassContext {
     private final DiagnosticCollector diagnostics;
     private final AnalysisManager analysisManager;
     private final SyntheticInjector syntheticInjector;
+    private boolean syntheticSelfObfuscationMode;
 
     public PassContext(
             ObfuscationConfig config,
@@ -71,6 +72,14 @@ public final class PassContext {
 
     public SyntheticInjector getSyntheticInjector() {
         return syntheticInjector;
+    }
+
+    public boolean isSyntheticSelfObfuscationMode() {
+        return syntheticSelfObfuscationMode;
+    }
+
+    public void setSyntheticSelfObfuscationMode(boolean syntheticSelfObfuscationMode) {
+        this.syntheticSelfObfuscationMode = syntheticSelfObfuscationMode;
     }
 
     /**

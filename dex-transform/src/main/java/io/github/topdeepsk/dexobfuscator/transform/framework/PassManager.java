@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * 统一混淆 Pass 调度器：
@@ -22,6 +23,16 @@ import java.util.Objects;
 public final class PassManager {
 
     private static final ChineseLogger LOG = ChineseLogger.of(PassManager.class);
+
+    private static final Set<String> SYNTHETIC_SELF_OBF_PASSES = Set.of(
+            "data-flow-obfuscation",
+            "mba-obfuscation",
+            "instruction-substitution",
+            "opaque-predicate",
+            "control-flow-flattening",
+            "exception-control-flow",
+            "register-obfuscation"
+    );
 
     private final List<Pass> passes = new ArrayList<>();
     private final MethodSandboxValidator sandboxValidator;
@@ -87,7 +98,98 @@ public final class PassManager {
             context.getAnalysisManager().clearMethodCaches();
         }
         context.getSyntheticInjector().finalizeSyntheticPayloads();
+        runSyntheticSelfObfuscation(app, context, allStats);
         return allStats;
+    }
+
+    /**
+     * 第二阶段：对已注入的合成辅助类执行全套 7 大语义保持自混淆（数据流/MBA/指令替换/不透明谓词/控制流平坦化/异常控制流/寄存器混淆）。
+     * 自动跳过基础设施类（异常信号类、不透明状态类、状态池类）与 &lt;init&gt;/&lt;clinit&gt; 防止类初始化死锁或递归自抛。
+     */
+    private void runSyntheticSelfObfuscation(
+            ApplicationIR app,
+            PassContext context,
+            List<PassStatistics> allStats
+    ) {
+        List<ClassIR> targetSyntheticClasses = new ArrayList<>();
+        for (ClassIR cls : app.getClasses()) {
+            if (cls.isSynthetic()
+                    && !context.getSyntheticInjector().isSyntheticInfrastructureClass(cls.getType())) {
+                targetSyntheticClasses.add(cls);
+            }
+        }
+        if (targetSyntheticClasses.isEmpty()) {
+            return;
+        }
+
+        context.setSyntheticSelfObfuscationMode(true);
+        try {
+            for (Pass pass : passes) {
+                if (!(pass instanceof MethodPass methodPass)
+                        || !SYNTHETIC_SELF_OBF_PASSES.contains(pass.getName())
+                        || !pass.isEnabled(context.getConfig())) {
+                    continue;
+                }
+                PassStatistics stats = new PassStatistics(pass.getName() + "[synth]");
+                long startNs = System.nanoTime();
+                LOG.info("开始执行合成类自混淆 Pass：{}（覆盖 {} 个合成类）",
+                        pass.getName(), targetSyntheticClasses.size());
+                runMethodPassOnSyntheticClasses(methodPass, targetSyntheticClasses, context, stats);
+                long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+                stats.setElapsedMillis(elapsedMs);
+                LOG.info("{}", stats.formatChineseSummary());
+                allStats.add(stats);
+                context.getAnalysisManager().clearMethodCaches();
+            }
+        } finally {
+            context.setSyntheticSelfObfuscationMode(false);
+        }
+    }
+
+    private void runMethodPassOnSyntheticClasses(
+            MethodPass pass,
+            List<ClassIR> syntheticClasses,
+            PassContext context,
+            PassStatistics stats
+    ) {
+        for (ClassIR cls : syntheticClasses) {
+            stats.incrementVisitedClasses();
+            for (int i = 0; i < cls.getMethods().size(); i++) {
+                MethodIR original = cls.getMethods().get(i);
+                stats.incrementVisitedMethods();
+                if (!original.hasImplementation() || original.isAbstract()
+                        || original.isNative() || original.isConstructor()) {
+                    stats.incrementSkippedMethods();
+                    continue;
+                }
+                MethodIR sandboxCopy = original.deepCopy();
+                try {
+                    PassResult result = pass.runOnMethod(cls, sandboxCopy, context);
+                    if (result == null || !result.isModified()) {
+                        stats.incrementSkippedMethods();
+                        continue;
+                    }
+                    sandboxCopy.canonicalizeRegisterLayout();
+                    sandboxCopy.invalidateCfg();
+                    DiagnosticCollector checkDiag = new DiagnosticCollector();
+                    if (validateInSandbox(sandboxCopy, context, checkDiag)) {
+                        cls.replaceMethod(i, sandboxCopy);
+                        stats.incrementModifiedMethods();
+                        stats.addTransformations(result.getTransformationCount());
+                        context.getAnalysisManager().invalidateMethod(sandboxCopy, result.getPreservedAnalyses());
+                    } else {
+                        stats.incrementRolledBackMethods();
+                        LOG.warn("合成方法 {} 在自混淆 Pass[{}] 校验失败，已回滚：{}",
+                                original.getSignature(), pass.getName(), checkDiag.formatErrorLog());
+                    }
+                } catch (Exception ex) {
+                    stats.incrementRolledBackMethods();
+                    LOG.warn("合成方法 {} 执行自混淆 Pass[{}] 发生异常并回滚：{}",
+                            original.getSignature(), pass.getName(), ex.getMessage());
+                }
+            }
+            context.getAnalysisManager().clearMethodCaches();
+        }
     }
 
     private void runApplicationPass(

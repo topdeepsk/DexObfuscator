@@ -88,7 +88,8 @@ public final class DataFlowObfuscationPass implements MethodPass {
                 Opcode op = instr.getOpcode();
 
                 // (a) 字符串加密：高强度模式下优先路由至 StringRouter（内部亦走 StringVault），其余全部直连 StringVault（零 const-string）
-                if ((op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO)
+                if (!context.isSyntheticSelfObfuscationMode()
+                        && (op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO)
                         && instr.getReference() instanceof StringReference sr
                         && !sr.getString().isEmpty()
                         && rng.chance(cfg.getProbability())) {
@@ -154,7 +155,7 @@ public final class DataFlowObfuscationPass implements MethodPass {
                         && rng.chance(cfg.getProbability())) {
                     int dst = instr.getRegisters().get(0);
                     int val = instr.getNarrowLiteral();
-                    SyntheticInjector.IndirectCallPlan intPlan = cfg.getIntensity() >= 2
+                    SyntheticInjector.IndirectCallPlan intPlan = (!context.isSyntheticSelfObfuscationMode() && cfg.getIntensity() >= 2)
                             ? context.getSyntheticInjector().registerIndirectIntConstant(val, rng)
                             : null;
                     if (intPlan != null) {
