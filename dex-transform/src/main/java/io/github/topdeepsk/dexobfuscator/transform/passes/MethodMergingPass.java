@@ -237,44 +237,44 @@ public final class MethodMergingPass implements ClassPass {
     }
 
     private void replaceWithForwardingStub(MethodIR orig, MethodReference mergedRef, int selector) {
-        int paramRegs = orig.getParameterRegisterCount();
         String retType = orig.getReturnType();
         boolean wideRet = "J".equals(retType) || "D".equals(retType);
         boolean voidRet = "V".equals(retType);
         boolean objRet = !voidRet && (retType.startsWith("L") || retType.startsWith("["));
-        int localCount = wideRet ? 2 : 1; // v0 (或 v0,v1) 既可放 selector 也可接返回值
-        int totalRegs = localCount + paramRegs;
 
         orig.getBasicBlocks().clear();
         orig.getTryRegions().clear();
-        orig.setRegisterCount(totalRegs);
+
+        // 直接沿用原方法的 parameterRegisters 映射，新分配独立的 selector 与返回值虚拟槽位
+        List<Integer> paramRegs = new ArrayList<>(orig.getParameterRegisters());
+        int selReg = orig.allocateVirtualRegister(false);
+        int retReg = voidRet ? -1 : orig.allocateVirtualRegister(wideRet);
 
         BasicBlock bb = orig.createBasicBlock();
         bb.setEntry(true);
-        int selReg = 0;
         bb.addInstruction(InstructionIR.constInt(selReg, selector));
 
-        int[] callRegs = new int[paramRegs + 1];
-        for (int i = 0; i < paramRegs; i++) {
-            callRegs[i] = localCount + i;
+        int[] callRegs = new int[paramRegs.size() + 1];
+        for (int i = 0; i < paramRegs.size(); i++) {
+            callRegs[i] = paramRegs.get(i);
         }
-        callRegs[paramRegs] = selReg;
+        callRegs[paramRegs.size()] = selReg;
         InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, mergedRef, callRegs);
         if (!voidRet) {
             Opcode mrOp = wideRet ? Opcode.MOVE_RESULT_WIDE
                     : (objRet ? Opcode.MOVE_RESULT_OBJECT : Opcode.MOVE_RESULT);
-            call.setFusedMoveResult(new io.github.topdeepsk.dexobfuscator.ir.model.FusedInvoke(mrOp, 0, -1));
+            call.setFusedMoveResult(new io.github.topdeepsk.dexobfuscator.ir.model.FusedInvoke(mrOp, retReg, -1));
         }
         bb.addInstruction(call);
 
         if (voidRet) {
             bb.addInstruction(InstructionIR.simple(Opcode.RETURN_VOID));
         } else if (wideRet) {
-            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_WIDE, 0));
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_WIDE, retReg));
         } else if (objRet) {
-            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, 0));
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, retReg));
         } else {
-            bb.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN, retReg));
         }
         orig.canonicalizeRegisterLayout();
         orig.invalidateCfg();
