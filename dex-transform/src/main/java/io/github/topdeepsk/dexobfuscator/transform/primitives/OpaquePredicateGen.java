@@ -23,10 +23,14 @@ public final class OpaquePredicateGen {
      * 纯 Java 验证 32 位数学恒真谓词变体（对任意 32 位 int 严格返回 true）。
      */
     public static boolean evalAlwaysTrueInt32(int variant, int x) {
-        return switch (Math.floorMod(variant, 4)) {
+        return switch (Math.floorMod(variant, 5)) {
             case 0 -> ((x * (x + 1)) & 1) == 0;
             case 1 -> ((x | ~x) + 1) == 0;
             case 2 -> (((x & 1) ^ ((x * x) & 1)) == 0);
+            case 3 -> {
+                int k = 0x5A3C96F1;
+                yield (((x ^ k) + ((x & k) + (x & k))) - (x + k)) == 0;
+            }
             default -> (x ^ x) == 0;
         };
     }
@@ -76,7 +80,7 @@ public final class OpaquePredicateGen {
             out.add(InstructionIR.constInt(inputReg, rng.nextInt()));
         }
 
-        int variant = rng.nextInt(3);
+        int variant = rng.nextInt(5);
         if (variant == 0) {
             // 恒等式：((x * (x + 1)) & 1) == 0（模 2^32 严格溢出安全）
             out.add(InstructionIR.constInt(rOne, 1));
@@ -89,13 +93,34 @@ public final class OpaquePredicateGen {
             out.add(InstructionIR.simple(Opcode.OR_INT, rVal, inputReg, rTmp));
             out.add(InstructionIR.constInt(rOne, 1));
             out.add(InstructionIR.simple(Opcode.ADD_INT, rVal, rVal, rOne));
-        } else {
+        } else if (variant == 2) {
             // 恒等式：((x & 1) ^ ((x * x) & 1)) == 0（奇偶性守恒）
             out.add(InstructionIR.constInt(rOne, 1));
             out.add(InstructionIR.simple(Opcode.AND_INT, rTmp, inputReg, rOne));
             out.add(InstructionIR.simple(Opcode.MUL_INT, rVal, inputReg, inputReg));
             out.add(InstructionIR.simple(Opcode.AND_INT, rVal, rVal, rOne));
             out.add(InstructionIR.simple(Opcode.XOR_INT, rVal, rVal, rTmp));
+        } else if (variant == 3) {
+            // MBA 恒等式：((x ^ k) + 2*(x & k)) - (x + k) == 0（模 2^32 严格成立，阻断常规反编译简化）
+            int k = rng.nextInt() | 1;
+            int rK = method.allocateVirtualRegister(false);
+            out.add(InstructionIR.constInt(rK, k));
+            out.add(InstructionIR.simple(Opcode.XOR_INT, rTmp, inputReg, rK));
+            out.add(InstructionIR.simple(Opcode.AND_INT, rOne, inputReg, rK));
+            out.add(InstructionIR.simple(Opcode.ADD_INT, rOne, rOne, rOne));
+            out.add(InstructionIR.simple(Opcode.ADD_INT, rVal, rTmp, rOne));
+            out.add(InstructionIR.simple(Opcode.ADD_INT, rTmp, inputReg, rK));
+            out.add(InstructionIR.simple(Opcode.SUB_INT, rVal, rVal, rTmp));
+        } else {
+            // 动态耦合恒等式：((x * (x + 1)) | S0) & 1 == 0（S0 在 clinit 中运行时初始化为偶数，无法静态折叠）
+            out.add(InstructionIR.constInt(rOne, 1));
+            out.add(InstructionIR.simple(Opcode.ADD_INT, rTmp, inputReg, rOne));
+            out.add(InstructionIR.simple(Opcode.MUL_INT, rVal, inputReg, rTmp));
+            if (opaqueStateField != null) {
+                out.add(InstructionIR.withReference(Opcode.SGET, opaqueStateField, rTmp));
+                out.add(InstructionIR.simple(Opcode.OR_INT, rVal, rVal, rTmp));
+            }
+            out.add(InstructionIR.simple(Opcode.AND_INT, rVal, rVal, rOne));
         }
 
         // 上述 rVal 恒为 0：IF_EQZ 恒跳转，IF_NEZ 恒不跳转

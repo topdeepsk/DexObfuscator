@@ -62,10 +62,11 @@ public final class OpaquePredicatePass implements MethodPass {
         LoopNestTree loops = context.getAnalysisManager().getLoopNestTree(method);
         TypeAnalysisResult typeRes = context.getAnalysisManager().getTypeAnalysis(method);
         int maxDepth = context.getConfig().getAnalysis().getMaxHotLoopDepthForHeavyObfuscation();
-        int maxInjections = Math.max(1, opt.getIntensity() * 2);
+        int maxInjections = Math.max(1, opt.getIntensity() * 3);
 
         Set<Integer> tryBlocks = collectTryBlockIds(method);
         FieldReference stateField = context.getSyntheticInjector().ensureOpaqueStateField();
+        FieldReference sinkField = context.getSyntheticInjector().ensureOpaqueSinkField();
 
         // 复制快照避免遍历时修改 blocks 列表
         List<BasicBlock> snapshot = new ArrayList<>(method.getBasicBlocks());
@@ -106,7 +107,7 @@ public final class OpaquePredicatePass implements MethodPass {
             realCont.getInstructions().addAll(tail);
 
             BasicBlock decoy = method.createBasicBlock();
-            populateTypeSafeDecoy(method, decoy, realCont.getId(), rng);
+            populateTypeSafeDecoy(method, decoy, realCont.getId(), stateField, sinkField, rng);
 
             boolean useAlwaysTrue = rng.nextBoolean();
             if (useAlwaysTrue) {
@@ -138,14 +139,23 @@ public final class OpaquePredicatePass implements MethodPass {
                 "注入 " + injected + " 处不透明谓词与合法虚假干扰块");
     }
 
-    private void populateTypeSafeDecoy(MethodIR method, BasicBlock decoy, int returnBlockId, DeterministicRandom rng) {
-        // 仅使用新分配的局部基本整型临时寄存器，绝不污染原方法任何活跃寄存器的值或类型
+    private void populateTypeSafeDecoy(
+            MethodIR method,
+            BasicBlock decoy,
+            int returnBlockId,
+            FieldReference stateField,
+            FieldReference sinkField,
+            DeterministicRandom rng
+    ) {
+        // 仅使用新分配的局部基本整型临时寄存器，并写入全局静态 SINK 字段制造不可 DCE 的副作用
         int r1 = method.allocateVirtualRegister(false);
         int r2 = method.allocateVirtualRegister(false);
-        decoy.addInstruction(InstructionIR.constInt(r1, rng.nextInt()));
+        decoy.addInstruction(InstructionIR.withReference(Opcode.SGET, stateField, r1));
         decoy.addInstruction(InstructionIR.constInt(r2, rng.nextInt() | 1));
         decoy.addInstruction(InstructionIR.simple(Opcode.XOR_INT, r1, r1, r2));
+        decoy.addInstruction(InstructionIR.simple(Opcode.MUL_INT, r1, r1, r2));
         decoy.addInstruction(InstructionIR.simple(Opcode.ADD_INT, r1, r1, r2));
+        decoy.addInstruction(InstructionIR.withReference(Opcode.SPUT, sinkField, r1));
         decoy.addInstruction(InstructionIR.gotoBlock(returnBlockId));
     }
 

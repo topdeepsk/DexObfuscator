@@ -67,7 +67,7 @@ public final class DexEmitter {
                     classIR.getAccessFlags(),
                     classIR.getSuperclass(),
                     classIR.getInterfaces(),
-                    classIR.getSourceFile(),
+                    preserveDebug ? classIR.getSourceFile() : null,
                     classIR.getAnnotations(),
                     classIR.getFields(),
                     emittedMethods

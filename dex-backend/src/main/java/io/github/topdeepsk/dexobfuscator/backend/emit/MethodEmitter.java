@@ -43,7 +43,7 @@ public final class MethodEmitter {
             boolean preserveDebugInfo
     ) {
         boolean noBody = !methodIR.hasImplementation() || methodIR.isAbstract() || methodIR.isNative();
-        List<ImmutableMethodParameter> params = buildParameters(methodIR, noBody);
+        List<ImmutableMethodParameter> params = buildParameters(methodIR, noBody || !preserveDebugInfo);
         if (noBody) {
             return new ImmutableMethod(
                     methodIR.getDefiningClass(),

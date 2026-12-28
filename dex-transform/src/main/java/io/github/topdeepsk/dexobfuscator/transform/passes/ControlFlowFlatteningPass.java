@@ -1,6 +1,7 @@
 package io.github.topdeepsk.dexobfuscator.transform.passes;
 
 import com.android.tools.smali.dexlib2.Opcode;
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import io.github.topdeepsk.dexobfuscator.analysis.liveness.LivenessAnalyzer;
 import io.github.topdeepsk.dexobfuscator.analysis.type.TypeAnalysisResult;
 import io.github.topdeepsk.dexobfuscator.analysis.type.TypeEnvironment;
@@ -8,6 +9,7 @@ import io.github.topdeepsk.dexobfuscator.analysis.type.TypeState;
 import io.github.topdeepsk.dexobfuscator.analysis.ssa.WebSplitter;
 import io.github.topdeepsk.dexobfuscator.core.config.ObfuscationConfig;
 import io.github.topdeepsk.dexobfuscator.core.random.DeterministicRandom;
+import io.github.topdeepsk.dexobfuscator.core.util.DexTypeUtils;
 import io.github.topdeepsk.dexobfuscator.ir.model.BasicBlock;
 import io.github.topdeepsk.dexobfuscator.ir.model.ClassIR;
 import io.github.topdeepsk.dexobfuscator.ir.model.InstructionIR;
@@ -81,6 +83,20 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             }
         }
 
+        // 0. 若方法体内覆写了参数寄存器，先在独立入口拷贝块中将 p0..pN 复制到全新局部寄存器并重写方法体，
+        //    彻底解除参数覆写对控制流平坦化的限制（若存在触及参数的 invoke-*/range 则安全跳过）
+        BasicBlock paramCopyBlock = null;
+        if (hasParameterWrite(method)) {
+            if (hasRangeTouchingParameter(method)) {
+                return PassResult.unchanged();
+            }
+            paramCopyBlock = isolateParametersToLocals(method);
+            if (paramCopyBlock == null) {
+                return PassResult.unchanged();
+            }
+            context.getAnalysisManager().invalidateMethod(method, PreservedAnalyses.none());
+        }
+
         // 1. 前置运行 WebSplitter 分离多类型共用寄存器槽
         WebSplitter.split(method);
         context.getAnalysisManager().invalidateMethod(method, PreservedAnalyses.none());
@@ -92,7 +108,26 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             return PassResult.unchanged();
         }
 
-        List<BasicBlock> originalBlocks = new ArrayList<>(method.getBasicBlocks());
+        // 记录 paramCopyBlock 中已由入口拷贝初始化的局部寄存器，序言中绝不可再将其清零覆盖
+        Set<Integer> paramCopiedLocals = new HashSet<>();
+        if (paramCopyBlock != null) {
+            for (InstructionIR ins : paramCopyBlock.getInstructions()) {
+                if (ins.getOpcodeInfo().setsRegisterA() && !ins.getRegisters().isEmpty()) {
+                    int dst = ins.getRegisters().get(0);
+                    paramCopiedLocals.add(dst);
+                    if (ins.getOpcodeInfo().isRegisterAWide()) {
+                        paramCopiedLocals.add(dst + 1);
+                    }
+                }
+            }
+        }
+
+        List<BasicBlock> originalBlocks = new ArrayList<>();
+        for (BasicBlock b : method.getBasicBlocks()) {
+            if (b != paramCopyBlock) {
+                originalBlocks.add(b);
+            }
+        }
         if (originalBlocks.size() < 2) {
             return PassResult.unchanged();
         }
@@ -104,9 +139,10 @@ public final class ControlFlowFlatteningPass implements MethodPass {
         }
 
         BasicBlock entryBlock = originalBlocks.get(0);
-        // 决定参与平坦化的块集合：全部原始块（入口块由新创建的序言块引导进入分发器）
+        int intensity = Math.max(1, opt.getIntensity());
+        // 高强度下默认采用 sparse-switch 与 32 位全范围随机状态码，显著提高反编译难度
         boolean useSparse = "SPARSE".equalsIgnoreCase(opt.getMode())
-                || (!"PACKED".equalsIgnoreCase(opt.getMode()) && rng.nextBoolean());
+                || (!"PACKED".equalsIgnoreCase(opt.getMode()) && (intensity >= 2 || rng.nextBoolean()));
 
         // 3. 为每个原始块分配唯一状态编号
         Map<Integer, Integer> blockToState = new LinkedHashMap<>();
@@ -116,16 +152,17 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             int stateVal;
             if (!useSparse) {
                 stateVal = baseState + i;
+                usedStates.add(stateVal);
             } else {
                 do {
-                    stateVal = rng.nextInt(100000) - 50000;
+                    stateVal = intensity >= 2 ? rng.nextInt() : (rng.nextInt(100000) - 50000);
                 } while (!usedStates.add(stateVal));
             }
             blockToState.put(originalBlocks.get(i).getId(), stateVal);
         }
 
         // 5. 严格验证 ART 分发器类型汇合安全性：
-        // (a) 若任意指令（含 FusedInvoke）覆写了参数寄存器，放弃平坦化（防止入口参数类型与覆写后类型在分发器合流成 Object/Conflict）
+        // (a) 若仍存在任意指令（含 FusedInvoke）覆写参数寄存器，放弃平坦化
         for (BasicBlock b : originalBlocks) {
             for (InstructionIR ins : b.getInstructions()) {
                 if (ins.getOpcodeInfo().setsRegisterA() && !ins.getRegisters().isEmpty()) {
@@ -223,18 +260,35 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             }
         }
 
-        // 4. 所有安全校验均通过后，再分配状态寄存器与创建序言/分发器/兜底块
+        // 4. 所有安全校验均通过后，再分配状态寄存器与动态迁移密钥寄存器，创建序言/分发器/兜底块
         int stateReg = method.allocateVirtualRegister(false);
+        int keyReg = method.allocateVirtualRegister(false);
+        boolean dynamicStateUpdate = intensity >= 2;
 
-        BasicBlock prologue = method.createBasicBlock();
-        prologue.setEntry(true);
-        entryBlock.setEntry(false);
+        BasicBlock prologue;
+        if (paramCopyBlock != null) {
+            prologue = paramCopyBlock;
+            prologue.setEntry(true);
+            entryBlock.setEntry(false);
+            // 移除 paramCopyBlock 末尾临时指向 entryBlock 的 goto（若有）
+            List<InstructionIR> pInstrs = prologue.getInstructions();
+            if (!pInstrs.isEmpty() && pInstrs.get(pInstrs.size() - 1).getOpcode() == Opcode.GOTO) {
+                pInstrs.remove(pInstrs.size() - 1);
+            }
+        } else {
+            prologue = method.createBasicBlock();
+            prologue.setEntry(true);
+            entryBlock.setEntry(false);
+        }
 
         BasicBlock dispatcher = method.createBasicBlock();
         BasicBlock fallback = method.createBasicBlock();
 
         for (Map.Entry<Integer, TypeState> entry : regsNeedingInit.entrySet()) {
             int reg = entry.getKey();
+            if (paramCopiedLocals.contains(reg)) {
+                continue; // 已由参数拷贝指令精确初始化，绝不可清零覆盖
+            }
             TypeState st = entry.getValue();
             if (isWideLowState(st)) {
                 prologue.addInstruction(InstructionIR.constWide(reg, 0L));
@@ -243,10 +297,13 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 prologue.addInstruction(InstructionIR.constInt(reg, 0));
             }
         }
+        if (dynamicStateUpdate) {
+            prologue.addInstruction(InstructionIR.constInt(keyReg, 0));
+        }
         prologue.addInstruction(InstructionIR.constInt(stateReg, blockToState.get(entryBlock.getId())));
         prologue.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
 
-        // 6. 构造主分发器 switch 指令
+        // 6. 构造主分发器 switch 指令，并在高强度模式下注入带副作用的不可达虚假 case 块干扰反编译
         InstructionIR switchInstr = InstructionIR.simple(
                 useSparse ? Opcode.SPARSE_SWITCH : Opcode.PACKED_SWITCH, stateReg
         );
@@ -254,21 +311,52 @@ public final class ControlFlowFlatteningPass implements MethodPass {
         for (BasicBlock b : originalBlocks) {
             cases.add(new SwitchCaseEntry(blockToState.get(b.getId()), b.getId()));
         }
+
+        List<BasicBlock> decoyCaseBlocks = new ArrayList<>();
+        if (intensity >= 2) {
+            FieldReference stateField = context.getSyntheticInjector().ensureOpaqueStateField();
+            FieldReference sinkField = context.getSyntheticInjector().ensureOpaqueSinkField();
+            int decoyCount = Math.min(4, intensity + 1);
+            int entryState = blockToState.get(entryBlock.getId());
+            int nextPackedKey = baseState + originalBlocks.size();
+            for (int d = 0; d < decoyCount; d++) {
+                int decoyKey;
+                if (!useSparse) {
+                    decoyKey = nextPackedKey++;
+                    usedStates.add(decoyKey);
+                } else {
+                    do {
+                        decoyKey = rng.nextInt();
+                    } while (!usedStates.add(decoyKey));
+                }
+                BasicBlock decoyBlock = method.createBasicBlock();
+                int rTmp = method.allocateVirtualRegister(false);
+                decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SGET, stateField, rTmp));
+                decoyBlock.addInstruction(InstructionIR.simple(Opcode.XOR_INT, rTmp, rTmp, stateReg));
+                decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SPUT, sinkField, rTmp));
+                emitStateTransition(decoyBlock.getInstructions(), stateReg, keyReg, decoyKey, entryState, true, rng);
+                decoyBlock.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+                cases.add(new SwitchCaseEntry(decoyKey, decoyBlock.getId()));
+                decoyCaseBlocks.add(decoyBlock);
+            }
+        }
+
         cases.sort(Comparator.comparingInt(SwitchCaseEntry::getKey));
         switchInstr.getSwitchCases().addAll(cases);
         dispatcher.addInstruction(switchInstr);
         // switch 默认 fall-through 到 fallback（循环回到 dispatcher，不会终止异常）
         fallback.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
 
-        // 7. 改写每个原始块的终结转移：改为更新 stateReg 并跳回 dispatcher
+        // 7. 改写每个原始块的终结转移：改为动态更新 stateReg（XOR/ADD 差分）并跳回 dispatcher
         List<BasicBlock> extraBridgeBlocks = new ArrayList<>();
         Map<Integer, BasicBlock> fallThroughBridgeMap = new HashMap<>();
         for (BasicBlock b : originalBlocks) {
+            int curState = blockToState.get(b.getId());
             List<InstructionIR> instrs = b.getInstructions();
             if (instrs.isEmpty()) {
                 Integer ft = fallThroughMap.get(b.getId());
                 if (ft != null && blockToState.containsKey(ft)) {
-                    instrs.add(InstructionIR.constInt(stateReg, blockToState.get(ft)));
+                    emitStateTransition(instrs, stateReg, keyReg, curState, blockToState.get(ft), dynamicStateUpdate, rng);
                     instrs.add(InstructionIR.gotoBlock(dispatcher.getId()));
                 }
                 continue;
@@ -281,7 +369,7 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 Integer targetState = blockToState.get(targetId);
                 if (targetState != null) {
                     instrs.remove(instrs.size() - 1);
-                    instrs.add(InstructionIR.constInt(stateReg, targetState));
+                    emitStateTransition(instrs, stateReg, keyReg, curState, targetState, dynamicStateUpdate, rng);
                     instrs.add(InstructionIR.gotoBlock(dispatcher.getId()));
                 }
             } else if (last.getOpcodeInfo().getCategory() == InstructionCategory.CONDITIONAL_BRANCH) {
@@ -291,16 +379,16 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 Integer falseState = falseTargetId == null ? null : blockToState.get(falseTargetId);
 
                 if (trueState != null && falseState != null) {
-                    // 创建 true 桥接块：stateReg = trueState; goto dispatcher
+                    // 创建 true 桥接块：动态更新 stateReg -> trueState; goto dispatcher
                     BasicBlock trueBridge = method.createBasicBlock();
-                    trueBridge.addInstruction(InstructionIR.constInt(stateReg, trueState));
+                    emitStateTransition(trueBridge.getInstructions(), stateReg, keyReg, curState, trueState, dynamicStateUpdate, rng);
                     trueBridge.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
                     extraBridgeBlocks.add(trueBridge);
 
-                    // 修改条件分支指向 trueBridge；fall-through 路径直接赋值 falseState 并跳回 dispatcher
+                    // 修改条件分支指向 trueBridge；fall-through 路径动态更新 falseState 并跳回 dispatcher
                     last.setBranchTargetBlockId(trueBridge.getId());
                     BasicBlock falseBridge = method.createBasicBlock();
-                    falseBridge.addInstruction(InstructionIR.constInt(stateReg, falseState));
+                    emitStateTransition(falseBridge.getInstructions(), stateReg, keyReg, curState, falseState, dynamicStateUpdate, rng);
                     falseBridge.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
                     extraBridgeBlocks.add(falseBridge);
                     // 用局部映射记录该块的必邻 fall-through 桥接块
@@ -309,14 +397,15 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             } else if (!last.getOpcodeInfo().getEffect().isTerminator()) {
                 Integer ft = fallThroughMap.get(b.getId());
                 if (ft != null && blockToState.containsKey(ft)) {
-                    instrs.add(InstructionIR.constInt(stateReg, blockToState.get(ft)));
+                    emitStateTransition(instrs, stateReg, keyReg, curState, blockToState.get(ft), dynamicStateUpdate, rng);
                     instrs.add(InstructionIR.gotoBlock(dispatcher.getId()));
                 }
             }
         }
 
-        // 8. 确定性打乱原始块物理顺序，同时保持条件分支块与其 falseBridge 严格物理相邻
+        // 8. 确定性打乱原始块与虚假 case 块物理顺序，同时保持条件分支块与其 falseBridge 严格物理相邻
         List<BasicBlock> shuffled = new ArrayList<>(originalBlocks);
+        shuffled.addAll(decoyCaseBlocks);
         Collections.shuffle(shuffled, new java.util.Random(rng.nextLong()));
 
         List<BasicBlock> finalLayout = new ArrayList<>();
@@ -355,6 +444,152 @@ public final class ControlFlowFlatteningPass implements MethodPass {
 
     private boolean isWideLowState(TypeState st) {
         return st.getKind() == TypeState.Kind.LONG || st.getKind() == TypeState.Kind.DOUBLE;
+    }
+
+    private void emitStateTransition(
+            List<InstructionIR> targetInstrs,
+            int stateReg,
+            int keyReg,
+            int curState,
+            int targetState,
+            boolean dynamicUpdate,
+            DeterministicRandom rng
+    ) {
+        if (!dynamicUpdate) {
+            targetInstrs.add(InstructionIR.constInt(stateReg, targetState));
+            return;
+        }
+        if (rng.nextBoolean()) {
+            // XOR 动态差分迁移：stateReg = stateReg ^ (curState ^ targetState)
+            int delta = curState ^ targetState;
+            targetInstrs.add(InstructionIR.constInt(keyReg, delta));
+            targetInstrs.add(InstructionIR.simple(Opcode.XOR_INT, stateReg, stateReg, keyReg));
+        } else {
+            // 模 2^32 加法差分迁移：stateReg = stateReg + (targetState - curState)
+            int delta = targetState - curState;
+            targetInstrs.add(InstructionIR.constInt(keyReg, delta));
+            targetInstrs.add(InstructionIR.simple(Opcode.ADD_INT, stateReg, stateReg, keyReg));
+        }
+    }
+
+    private boolean hasParameterWrite(MethodIR method) {
+        for (BasicBlock b : method.getBasicBlocks()) {
+            for (InstructionIR ins : b.getInstructions()) {
+                if (ins.getOpcodeInfo().setsRegisterA() && !ins.getRegisters().isEmpty()) {
+                    int dst = ins.getRegisters().get(0);
+                    if (method.isParameterRegister(dst)
+                            || (ins.getOpcodeInfo().isRegisterAWide() && method.isParameterRegister(dst + 1))) {
+                        return true;
+                    }
+                }
+                if (ins.hasFusedMoveResult()) {
+                    int mr = ins.getFusedMoveResult().getResultRegister();
+                    if (method.isParameterRegister(mr)
+                            || (ins.getFusedMoveResult().getMoveResultOpcode() == Opcode.MOVE_RESULT_WIDE
+                            && method.isParameterRegister(mr + 1))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean hasRangeTouchingParameter(MethodIR method) {
+        for (BasicBlock b : method.getBasicBlocks()) {
+            for (InstructionIR ins : b.getInstructions()) {
+                if (ins.isRange() && ins.getRangeCount() > 0) {
+                    int start = ins.getRangeStart();
+                    for (int i = 0; i < ins.getRangeCount(); i++) {
+                        if (method.isParameterRegister(start + i)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 将参数寄存器 p0..pN 在新入口块中精确拷贝到全新局部寄存器，并将原方法体中的所有参数引用替换为局部副本，
+     * 使覆写参数寄存器的方法也能安全进入控制流平坦化。
+     */
+    private BasicBlock isolateParametersToLocals(MethodIR method) {
+        List<Integer> paramRegs = method.getParameterRegisters();
+        if (paramRegs.isEmpty()) {
+            return null;
+        }
+        List<String> fullDescriptors = new ArrayList<>();
+        if (!method.isStatic()) {
+            fullDescriptors.add(method.getDefiningClass());
+        }
+        fullDescriptors.addAll(method.getParameterTypes());
+
+        // 校验槽位数与参数描述符严格匹配
+        int expectedSlots = 0;
+        for (String desc : fullDescriptors) {
+            expectedSlots += DexTypeUtils.isWideType(desc) ? 2 : 1;
+        }
+        if (expectedSlots != paramRegs.size()) {
+            return null;
+        }
+
+        Map<Integer, Integer> paramToLocal = new HashMap<>();
+        List<InstructionIR> copyInstrs = new ArrayList<>();
+        int slotIdx = 0;
+        for (String desc : fullDescriptors) {
+            boolean wide = DexTypeUtils.isWideType(desc);
+            boolean ref = DexTypeUtils.isReferenceType(desc);
+            int pReg = paramRegs.get(slotIdx);
+            int copyReg = method.allocateVirtualRegister(wide);
+            paramToLocal.put(pReg, copyReg);
+            if (wide) {
+                paramToLocal.put(paramRegs.get(slotIdx + 1), copyReg + 1);
+                copyInstrs.add(InstructionIR.simple(Opcode.MOVE_WIDE_16, copyReg, pReg));
+                slotIdx += 2;
+            } else if (ref) {
+                copyInstrs.add(InstructionIR.simple(Opcode.MOVE_OBJECT_16, copyReg, pReg));
+                slotIdx += 1;
+            } else {
+                copyInstrs.add(InstructionIR.simple(Opcode.MOVE_16, copyReg, pReg));
+                slotIdx += 1;
+            }
+        }
+
+        // 重写原方法体全部基本块中的参数寄存器引用
+        List<BasicBlock> existingBlocks = new ArrayList<>(method.getBasicBlocks());
+        for (BasicBlock b : existingBlocks) {
+            for (InstructionIR ins : b.getInstructions()) {
+                List<Integer> regs = ins.getRegisters();
+                for (int i = 0; i < regs.size(); i++) {
+                    Integer mapped = paramToLocal.get(regs.get(i));
+                    if (mapped != null) {
+                        regs.set(i, mapped);
+                    }
+                }
+                if (ins.hasFusedMoveResult()) {
+                    int mr = ins.getFusedMoveResult().getResultRegister();
+                    Integer mappedMr = paramToLocal.get(mr);
+                    if (mappedMr != null) {
+                        ins.getFusedMoveResult().setResultRegister(mappedMr);
+                    }
+                }
+            }
+        }
+
+        BasicBlock oldEntry = existingBlocks.get(0);
+        BasicBlock copyBlock = method.createBasicBlock();
+        copyBlock.getInstructions().addAll(copyInstrs);
+        copyBlock.addInstruction(InstructionIR.gotoBlock(oldEntry.getId()));
+        copyBlock.setEntry(true);
+        oldEntry.setEntry(false);
+
+        // 将 copyBlock 置于方法物理块首位
+        method.getBasicBlocks().remove(copyBlock);
+        method.getBasicBlocks().add(0, copyBlock);
+        method.invalidateCfg();
+        return copyBlock;
     }
 
     private boolean transitionsToDispatcher(

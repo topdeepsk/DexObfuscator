@@ -35,15 +35,6 @@ public final class LinearScanAllocator implements RegisterAllocator {
         if (!method.hasImplementation()) {
             return fallbackAllocator.allocate(method);
         }
-        // 含 invoke-range 或异常处理较复杂时先检查是否存在 range 约束，存在则优先保障连续性
-        for (BasicBlock block : method.getBasicBlocks()) {
-            for (InstructionIR instr : block.getInstructions()) {
-                if (instr.isRange()) {
-                    return fallbackAllocator.allocate(method);
-                }
-            }
-        }
-
         // 先规范化并执行活性与类型分析
         method.canonicalizeRegisterLayout();
         LivenessAnalyzer.LivenessResult liveness = LivenessAnalyzer.analyze(method);
@@ -59,6 +50,55 @@ public final class LinearScanAllocator implements RegisterAllocator {
                     if (acc.isWide()) {
                         wideLowRegs.add(acc.getRegister());
                         wideHighRegs.add(acc.getRegister() + 1);
+                    }
+                }
+            }
+        }
+
+        // 收集所有 invoke-*/range 涉及的连续寄存器区间：仅钉住 range 组，其余非 range 局部变量继续走线性扫描压缩
+        List<int[]> rawRanges = new ArrayList<>();
+        for (BasicBlock block : method.getBasicBlocks()) {
+            for (InstructionIR instr : block.getInstructions()) {
+                if (instr.isRange() && instr.getRangeCount() > 0) {
+                    int start = instr.getRangeStart();
+                    int end = start + instr.getRangeCount() - 1;
+                    // 扩展边界，避免把宽寄存器的高低槽拆开
+                    boolean expanded = true;
+                    while (expanded) {
+                        expanded = false;
+                        if (wideHighRegs.contains(start) && start > 0) {
+                            start--;
+                            expanded = true;
+                        }
+                        if (wideLowRegs.contains(end)) {
+                            end++;
+                            expanded = true;
+                        }
+                    }
+                    rawRanges.add(new int[]{start, end});
+                }
+            }
+        }
+
+        List<int[]> mergedRanges = new ArrayList<>();
+        if (!rawRanges.isEmpty()) {
+            rawRanges.sort(Comparator.comparingInt(a -> a[0]));
+            int[] curRange = new int[]{rawRanges.get(0)[0], rawRanges.get(0)[1]};
+            for (int i = 1; i < rawRanges.size(); i++) {
+                int[] next = rawRanges.get(i);
+                if (next[0] <= curRange[1] + 1) {
+                    curRange[1] = Math.max(curRange[1], next[1]);
+                } else {
+                    mergedRanges.add(curRange);
+                    curRange = new int[]{next[0], next[1]};
+                }
+            }
+            mergedRanges.add(curRange);
+            // 若任意 range 区间触及参数寄存器区，则安全回退以维持局部与参数跨界连续性
+            for (int[] rg : mergedRanges) {
+                for (int r = rg[0]; r <= rg[1]; r++) {
+                    if (paramSet.contains(r)) {
+                        return fallbackAllocator.allocate(method);
                     }
                 }
             }
@@ -80,11 +120,25 @@ public final class LinearScanAllocator implements RegisterAllocator {
             }
         }
 
-        // 收集所有非参数、非宽寄存器高半槽的局部活跃区间
+        // 先为所有 range 连续组分配专属物理连续槽位，绝不被非 range 局部变量复用
+        Map<Integer, Integer> virtualToPhysical = new LinkedHashMap<>();
+        Set<Integer> rangePinnedRegs = new LinkedHashSet<>();
+        int nextFreeSlot = 0;
+        for (int[] rg : mergedRanges) {
+            int base = nextFreeSlot;
+            for (int r = rg[0]; r <= rg[1]; r++) {
+                virtualToPhysical.put(r, base + (r - rg[0]));
+                rangePinnedRegs.add(r);
+            }
+            nextFreeSlot += (rg[1] - rg[0] + 1);
+        }
+        int pinnedEndSlot = nextFreeSlot;
+
+        // 收集所有非参数、非宽寄存器高半槽、非 range 钉住槽的局部活跃区间
         List<LivenessAnalyzer.LiveInterval> localIntervals = new ArrayList<>();
         for (LivenessAnalyzer.LiveInterval interval : liveness.getLiveIntervals().values()) {
             int reg = interval.getRegister();
-            if (paramSet.contains(reg) || wideHighRegs.contains(reg)) {
+            if (paramSet.contains(reg) || wideHighRegs.contains(reg) || rangePinnedRegs.contains(reg)) {
                 continue;
             }
             localIntervals.add(interval);
@@ -92,12 +146,10 @@ public final class LinearScanAllocator implements RegisterAllocator {
         localIntervals.sort(Comparator.comparingInt(LivenessAnalyzer.LiveInterval::getStartPoint)
                 .thenComparingInt(LivenessAnalyzer.LiveInterval::getRegister));
 
-        // 经典 Linear Scan 扫描分配物理槽位
+        // 经典 Linear Scan 扫描分配物理槽位（仅在 [pinnedEndSlot, nextFreeSlot) 内复用）
         List<ActiveEntry> active = new ArrayList<>();
-        Map<Integer, Integer> virtualToPhysical = new LinkedHashMap<>();
         Map<Integer, String> physicalTag = new LinkedHashMap<>();
         Set<Integer> usedSlots = new LinkedHashSet<>();
-        int nextFreeSlot = 0;
 
         for (LivenessAnalyzer.LiveInterval cur : localIntervals) {
             int reg = cur.getRegister();
@@ -119,7 +171,7 @@ public final class LinearScanAllocator implements RegisterAllocator {
             // 尝试复用已释放且同类型标签的空闲物理槽位
             int chosenSlot = -1;
             if (!"MIXED".equals(tag)) {
-                for (int cand = 0; cand < nextFreeSlot; cand++) {
+                for (int cand = pinnedEndSlot; cand < nextFreeSlot; cand++) {
                     if (usedSlots.contains(cand)) continue;
                     if (wide && (cand + 1 >= nextFreeSlot || usedSlots.contains(cand + 1))) continue;
                     if (tag.equals(physicalTag.get(cand)) && (!wide || tag.equals(physicalTag.get(cand + 1)))) {

@@ -63,15 +63,32 @@ public final class ExceptionControlFlowPass implements MethodPass {
         }
 
         LoopNestTree loops = context.getAnalysisManager().getLoopNestTree(method);
-        int maxDepth = context.getConfig().getAnalysis().getMaxHotLoopDepthForHeavyObfuscation();
-        int maxInjections = Math.max(1, opt.getIntensity());
+        int intensity = Math.max(1, opt.getIntensity());
+        int maxInjections = Math.max(1, intensity * 2);
 
         Set<Integer> existingTryBlocks = collectTryBlockIds(method);
         FieldReference excField = context.getSyntheticInjector().ensureStacklessException();
         String excType = context.getSyntheticInjector().getStacklessExceptionType();
 
+        // 检测方法是否含 switch 分发器（如刚被控制流平坦化），若是则允许对少量 depth=1 的 GOTO 回边做异常路由耦合
+        boolean hasSwitchDispatcher = false;
+        for (BasicBlock b : method.getBasicBlocks()) {
+            for (InstructionIR ins : b.getInstructions()) {
+                Opcode op = ins.getOpcode();
+                if (op == Opcode.PACKED_SWITCH || op == Opcode.SPARSE_SWITCH) {
+                    hasSwitchDispatcher = true;
+                    break;
+                }
+            }
+            if (hasSwitchDispatcher) {
+                break;
+            }
+        }
+
         List<BasicBlock> snapshot = new ArrayList<>(method.getBasicBlocks());
         int injected = 0;
+        int cffEdgeInjected = 0;
+        int maxCffEdges = intensity >= 2 ? Math.min(2, intensity) : 0;
 
         for (BasicBlock block : snapshot) {
             if (injected >= maxInjections) {
@@ -80,12 +97,43 @@ public final class ExceptionControlFlowPass implements MethodPass {
             if (block.isCatchHandler() || existingTryBlocks.contains(block.getId())) {
                 continue;
             }
-            // 严格避开循环内（含 depth >= 1），防止异常路径引入性能回退
-            if (loops.getLoopDepth(block.getId()) > Math.min(0, maxDepth)) {
+            int depth = loops.getLoopDepth(block.getId());
+            List<InstructionIR> instrs = block.getInstructions();
+
+            // 高强度 + CFF 耦合：将平坦化块末尾的 GOTO 分发器回边改写为无栈异常 throw/catch 路由，瓦解 JADX 结构化恢复
+            if (hasSwitchDispatcher && depth == 1 && cffEdgeInjected < maxCffEdges && !instrs.isEmpty()) {
+                InstructionIR last = instrs.get(instrs.size() - 1);
+                Opcode lastOp = last.getOpcode();
+                if ((lastOp == Opcode.GOTO || lastOp == Opcode.GOTO_16 || lastOp == Opcode.GOTO_32)
+                        && rng.chance(opt.getProbability())) {
+                    int origTarget = last.getBranchTargetBlockId();
+                    BasicBlock throwBlock = method.createBasicBlock();
+                    int excReg = method.allocateVirtualRegister(false);
+                    throwBlock.addInstruction(InstructionIR.withReference(Opcode.SGET_OBJECT, excField, excReg));
+                    throwBlock.addInstruction(InstructionIR.simple(Opcode.THROW, excReg));
+
+                    BasicBlock catchBlock = method.createBasicBlock();
+                    catchBlock.setCatchHandler(true);
+                    int caughtReg = method.allocateVirtualRegister(false);
+                    catchBlock.addInstruction(InstructionIR.simple(Opcode.MOVE_EXCEPTION, caughtReg));
+                    catchBlock.addInstruction(InstructionIR.gotoBlock(origTarget));
+
+                    last.setBranchTargetBlockId(throwBlock.getId());
+                    method.getTryRegions().add(new TryRegion(
+                            Set.of(throwBlock.getId()),
+                            List.of(new CatchHandler(excType, catchBlock.getId()))
+                    ));
+                    cffEdgeInjected++;
+                    injected++;
+                    continue;
+                }
+            }
+
+            // 非 CFF 场景严格避开循环内（depth >= 1），防止异常路径引入热点循环性能回退
+            if (depth > 0) {
                 continue;
             }
             int safeStart = block.getSafeInsertStartIndex();
-            List<InstructionIR> instrs = block.getInstructions();
             if (instrs.size() - safeStart < 2) {
                 continue;
             }

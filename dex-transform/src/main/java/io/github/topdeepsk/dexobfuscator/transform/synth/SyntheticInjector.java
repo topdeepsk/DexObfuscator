@@ -55,6 +55,7 @@ public final class SyntheticInjector {
     private String stacklessExceptionType;
     private FieldReference stacklessExceptionInstanceField;
     private FieldReference opaqueStateField;
+    private FieldReference opaqueSinkField;
     private ClassIR trampolineClass;
     private final Map<String, MethodReference> trampolineCache = new LinkedHashMap<>();
     private MethodReference reflectionProxyMethod;
@@ -243,6 +244,14 @@ public final class SyntheticInjector {
         cls.getFields().add(stateField);
         FieldReference fieldRef = new ImmutableFieldReference(classType, "S0", "I");
 
+        Field sinkField = new ImmutableField(
+                classType, "SINK", "I",
+                AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
+                null, Set.of(), Set.of()
+        );
+        cls.getFields().add(sinkField);
+        opaqueSinkField = new ImmutableFieldReference(classType, "SINK", "I");
+
         // <clinit>()V: int a = rand1; int b = a + 1; S0 = a * b; （必为偶数）
         MethodIR clinit = new MethodIR(
                 classType, "<clinit>", List.of(), List.of(), "V",
@@ -262,6 +271,14 @@ public final class SyntheticInjector {
 
         opaqueStateField = fieldRef;
         return opaqueStateField;
+    }
+
+    /**
+     * 按需返回不可被死代码消除（DCE）的合成静态副作用写入槽字段 OpaqueRuntimeState.SINK。
+     */
+    public FieldReference ensureOpaqueSinkField() {
+        ensureOpaqueStateField();
+        return opaqueSinkField;
     }
 
     /**
