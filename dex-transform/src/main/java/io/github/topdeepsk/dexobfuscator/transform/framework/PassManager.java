@@ -84,6 +84,7 @@ public final class PassManager {
             stats.setElapsedMillis(elapsedMs);
             LOG.info("{}", stats.formatChineseSummary());
             allStats.add(stats);
+            context.getAnalysisManager().clearMethodCaches();
         }
         return allStats;
     }

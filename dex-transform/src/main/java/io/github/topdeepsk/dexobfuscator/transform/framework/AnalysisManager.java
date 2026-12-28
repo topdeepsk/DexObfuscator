@@ -30,6 +30,8 @@ public final class AnalysisManager {
     private ClassHierarchy classHierarchy;
     private CallGraph callGraph;
 
+    private static final int MAX_METHOD_CACHE_ENTRIES = 256;
+
     private final Map<String, DominatorTree> domTreeCache = new HashMap<>();
     private final Map<String, LoopNestTree> loopTreeCache = new HashMap<>();
     private final Map<String, LivenessAnalyzer.LivenessResult> livenessCache = new HashMap<>();
@@ -66,32 +68,66 @@ public final class AnalysisManager {
     }
 
     public DominatorTree getDominatorTree(MethodIR method) {
+        if (domTreeCache.size() >= MAX_METHOD_CACHE_ENTRIES) {
+            domTreeCache.clear();
+        }
         return domTreeCache.computeIfAbsent(method.getSignature(), k -> DominatorTree.build(method.getOrBuildCfg()));
     }
 
     public LoopNestTree getLoopNestTree(MethodIR method) {
+        if (loopTreeCache.size() >= MAX_METHOD_CACHE_ENTRIES) {
+            loopTreeCache.clear();
+        }
         return loopTreeCache.computeIfAbsent(method.getSignature(),
                 k -> LoopAnalyzer.analyze(method.getOrBuildCfg(), getDominatorTree(method)));
     }
 
     public LivenessAnalyzer.LivenessResult getLiveness(MethodIR method) {
+        if (livenessCache.size() >= MAX_METHOD_CACHE_ENTRIES) {
+            livenessCache.clear();
+        }
         return livenessCache.computeIfAbsent(method.getSignature(), k -> LivenessAnalyzer.analyze(method));
     }
 
     public TypeAnalysisResult getTypeAnalysis(MethodIR method) {
+        if (typeCache.size() >= MAX_METHOD_CACHE_ENTRIES) {
+            typeCache.clear();
+        }
         return typeCache.computeIfAbsent(method.getSignature(), k -> typeAnalyzer.analyzeOnIR(method));
     }
 
     public DefUseAnalysis getDefUse(MethodIR method) {
+        if (defUseCache.size() >= MAX_METHOD_CACHE_ENTRIES) {
+            defUseCache.clear();
+        }
         return defUseCache.computeIfAbsent(method.getSignature(), k -> DefUseAnalysis.build(method));
     }
 
     public ExceptionAnalyzer.ExceptionAnalysisResult getExceptionAnalysis(MethodIR method) {
+        if (exceptionCache.size() >= MAX_METHOD_CACHE_ENTRIES) {
+            exceptionCache.clear();
+        }
         return exceptionCache.computeIfAbsent(method.getSignature(), k -> ExceptionAnalyzer.analyze(method));
     }
 
     public MonitorAnalyzer.MonitorAnalysisResult getMonitorAnalysis(MethodIR method) {
+        if (monitorCache.size() >= MAX_METHOD_CACHE_ENTRIES) {
+            monitorCache.clear();
+        }
         return monitorCache.computeIfAbsent(method.getSignature(), k -> MonitorAnalyzer.analyze(method));
+    }
+
+    /**
+     * 释放全部方法级缓存（保留应用级 CHA 与 CallGraph），防止处理数万方法大型 APK 时堆内存累积。
+     */
+    public void clearMethodCaches() {
+        domTreeCache.clear();
+        loopTreeCache.clear();
+        livenessCache.clear();
+        typeCache.clear();
+        defUseCache.clear();
+        exceptionCache.clear();
+        monitorCache.clear();
     }
 
     /**
