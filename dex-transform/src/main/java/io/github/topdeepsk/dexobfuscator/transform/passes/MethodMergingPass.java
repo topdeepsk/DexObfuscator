@@ -90,7 +90,10 @@ public final class MethodMergingPass implements ClassPass {
         if (mergedGroups == 0) {
             return PassResult.unchanged("类中无可合并的兼容 private static 方法组");
         }
-        return PassResult.changed(mergedGroups, PreservedAnalyses.none(), "成功合并 " + mergedGroups + " 组私有静态方法");
+        // 类内合并 private static 方法不改变类继承层次，且不引入新的反射调用，保留 CHA 与 CallGraph 缓存避免 O(N^2) 重建
+        return PassResult.changed(mergedGroups,
+                PreservedAnalyses.of(PreservedAnalyses.AnalysisKind.CLASS_HIERARCHY, PreservedAnalyses.AnalysisKind.CALL_GRAPH),
+                "成功合并 " + mergedGroups + " 组私有静态方法");
     }
 
     private boolean isEligibleForMerge(ClassIR cls, MethodIR m, PassContext context, CallGraph callGraph) {
