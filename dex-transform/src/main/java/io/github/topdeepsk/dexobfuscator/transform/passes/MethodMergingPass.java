@@ -219,18 +219,65 @@ public final class MethodMergingPass implements ClassPass {
         );
         classIR.getMethods().add(merged);
 
-        // 同步更新同类内所有调用点指向合并后的分发方法，同时保留轻量转发或直接移除被合并的私有方法
+        // 同步更新同类内所有调用点指向合并后的分发方法，同时将被合并的原方法体替换为轻量转发桩
+        // （避免外部未改写调用点、invoke-range 或后端回退原始字节码的调用方触发 NoSuchMethodError）
         Set<String> mergedSigs = sigToSelector.keySet();
         for (MethodIR caller : classIR.getMethods()) {
-            if (caller == merged || !caller.hasImplementation()) {
+            if (caller == merged || !caller.hasImplementation() || mergedSigs.contains(caller.getSignature())) {
                 continue;
             }
             rewriteCallSites(caller, classIR.getType(), sigToSelector, mergedRef);
         }
 
-        // 移除已被合并的原 private static 方法（因仅限本类可见且调用点已全部重定向）
-        classIR.getMethods().removeIf(m -> mergedSigs.contains(m.getSignature()));
+        // 将被合并的原 private static 方法体替换为最小转发桩，原实现已完整迁入 merged 分发方法
+        for (int idx = 0; idx < batch.size(); idx++) {
+            replaceWithForwardingStub(batch.get(idx), mergedRef, idx);
+        }
         return true;
+    }
+
+    private void replaceWithForwardingStub(MethodIR orig, MethodReference mergedRef, int selector) {
+        int paramRegs = orig.getParameterRegisterCount();
+        String retType = orig.getReturnType();
+        boolean wideRet = "J".equals(retType) || "D".equals(retType);
+        boolean voidRet = "V".equals(retType);
+        boolean objRet = !voidRet && (retType.startsWith("L") || retType.startsWith("["));
+        int localCount = wideRet ? 2 : 1; // v0 (或 v0,v1) 既可放 selector 也可接返回值
+        int totalRegs = localCount + paramRegs;
+
+        orig.getBasicBlocks().clear();
+        orig.getTryRegions().clear();
+        orig.setRegisterCount(totalRegs);
+
+        BasicBlock bb = orig.createBasicBlock();
+        bb.setEntry(true);
+        int selReg = 0;
+        bb.addInstruction(InstructionIR.constInt(selReg, selector));
+
+        int[] callRegs = new int[paramRegs + 1];
+        for (int i = 0; i < paramRegs; i++) {
+            callRegs[i] = localCount + i;
+        }
+        callRegs[paramRegs] = selReg;
+        InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, mergedRef, callRegs);
+        if (!voidRet) {
+            Opcode mrOp = wideRet ? Opcode.MOVE_RESULT_WIDE
+                    : (objRet ? Opcode.MOVE_RESULT_OBJECT : Opcode.MOVE_RESULT);
+            call.setFusedMoveResult(new io.github.topdeepsk.dexobfuscator.ir.model.FusedInvoke(mrOp, 0, -1));
+        }
+        bb.addInstruction(call);
+
+        if (voidRet) {
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_VOID));
+        } else if (wideRet) {
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_WIDE, 0));
+        } else if (objRet) {
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, 0));
+        } else {
+            bb.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+        }
+        orig.canonicalizeRegisterLayout();
+        orig.invalidateCfg();
     }
 
     private void rewriteCallSites(

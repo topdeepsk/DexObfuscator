@@ -382,11 +382,18 @@ public final class ControlFlowFlatteningPass implements MethodPass {
     }
 
     private TypeState mergeStrictForDispatcher(TypeState a, TypeState b) {
-        if (a.getKind() == TypeState.Kind.ZERO || a.getKind() == TypeState.Kind.NULL) {
-            return (b.getKind() == TypeState.Kind.LONG || b.getKind() == TypeState.Kind.DOUBLE) ? null : b;
+        // ZERO（const/4 v, 0）可能被消费为 boolean/int/float，绝不可与 REFERENCE 在分发器合流（否则 ART 合流为 Reference 导致 move cat=1 报错）
+        if (a.getKind() == TypeState.Kind.ZERO) {
+            return (b.getKind() == TypeState.Kind.ZERO || b.isStrictlyPrimitiveInt() || b.getKind() == TypeState.Kind.FLOAT) ? b : null;
         }
-        if (b.getKind() == TypeState.Kind.ZERO || b.getKind() == TypeState.Kind.NULL) {
-            return (a.getKind() == TypeState.Kind.LONG || a.getKind() == TypeState.Kind.DOUBLE) ? null : a;
+        if (b.getKind() == TypeState.Kind.ZERO) {
+            return (a.getKind() == TypeState.Kind.ZERO || a.isStrictlyPrimitiveInt() || a.getKind() == TypeState.Kind.FLOAT) ? a : null;
+        }
+        if (a.getKind() == TypeState.Kind.NULL) {
+            return (b.getKind() == TypeState.Kind.NULL || b.getKind() == TypeState.Kind.REFERENCE) ? b : null;
+        }
+        if (b.getKind() == TypeState.Kind.NULL) {
+            return (a.getKind() == TypeState.Kind.NULL || a.getKind() == TypeState.Kind.REFERENCE) ? a : null;
         }
         if (a.isStrictlyPrimitiveInt() && b.isStrictlyPrimitiveInt()) {
             return TypeState.INT;

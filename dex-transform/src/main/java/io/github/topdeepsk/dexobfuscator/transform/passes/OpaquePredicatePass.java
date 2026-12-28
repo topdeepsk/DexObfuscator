@@ -164,8 +164,19 @@ public final class OpaquePredicatePass implements MethodPass {
         if (env == null) {
             return -1;
         }
+        Set<Integer> writtenRegs = new HashSet<>();
+        for (BasicBlock b : method.getBasicBlocks()) {
+            for (InstructionIR ins : b.getInstructions()) {
+                if (ins.getOpcodeInfo().setsRegisterA() && !ins.getRegisters().isEmpty()) {
+                    writtenRegs.add(ins.getRegisters().get(0));
+                }
+                if (ins.hasFusedMoveResult()) {
+                    writtenRegs.add(ins.getFusedMoveResult().getResultRegister());
+                }
+            }
+        }
         for (int r : method.getParameterRegisters()) {
-            if (r >= 0 && r < env.size()) {
+            if (!writtenRegs.contains(r) && r >= 0 && r < env.size()) {
                 TypeState st = env.get(r);
                 if (st != null && st.isStrictlyPrimitiveInt()) {
                     return r;
