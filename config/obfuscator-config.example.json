@@ -1,0 +1,112 @@
+{
+  "inputPath": "input/classes.dex",
+  "outputPath": "output/classes.dex",
+  "androidJarPath": "",
+  "reportDir": "output/reports",
+  "minSdk": 21,
+  "strictMode": true,
+  "verifyOutput": true,
+  "preserveDebugInfo": true,
+  "dryRun": false,
+  "seed": 20261228,
+  "registerAllocationMode": "PRESERVE_LAYOUT",
+  "filter": {
+    "includePackages": [],
+    "excludePackages": [
+      "android.",
+      "androidx.",
+      "java.",
+      "javax.",
+      "kotlin.",
+      "kotlinx.",
+      "dalvik.",
+      "com.google.android."
+    ],
+    "includeClasses": [],
+    "excludeClasses": [],
+    "includeMethods": [],
+    "excludeMethods": [],
+    "keepAnnotations": [
+      "Landroidx/annotation/Keep;",
+      "Landroid/support/annotation/Keep;",
+      "Lio/github/topdeepsk/dexobfuscator/Keep;"
+    ],
+    "obfuscateAnnotations": [
+      "Lio/github/topdeepsk/dexobfuscator/Obfuscate;"
+    ],
+    "defaultExcludeSystemPackages": true
+  },
+  "analysis": {
+    "enableTypeAnalysis": true,
+    "enableSsa": true,
+    "enableCallGraph": true,
+    "maxHotLoopDepthForHeavyObfuscation": 1
+  },
+  "passes": {
+    "methodSplitting": {
+      "enabled": true,
+      "probability": 0.6,
+      "intensity": 1
+    },
+    "methodMerging": {
+      "enabled": true,
+      "probability": 0.6,
+      "intensity": 1
+    },
+    "methodCallObfuscation": {
+      "enabled": true,
+      "probability": 0.7,
+      "intensity": 1,
+      "mode": "TRAMPOLINE"
+    },
+    "dataFlowObfuscation": {
+      "enabled": true,
+      "probability": 0.8,
+      "intensity": 2
+    },
+    "mbaObfuscation": {
+      "enabled": true,
+      "probability": 0.7,
+      "intensity": 1
+    },
+    "instructionSubstitution": {
+      "enabled": true,
+      "probability": 0.7,
+      "intensity": 1
+    },
+    "opaquePredicate": {
+      "enabled": true,
+      "probability": 0.6,
+      "intensity": 1
+    },
+    "controlFlowFlattening": {
+      "enabled": true,
+      "probability": 0.7,
+      "intensity": 1
+    },
+    "exceptionControlFlow": {
+      "enabled": true,
+      "probability": 0.5,
+      "intensity": 1
+    },
+    "registerObfuscation": {
+      "enabled": true,
+      "probability": 0.8,
+      "intensity": 1
+    }
+  },
+  "multiDex": {
+    "enabled": true,
+    "maxMethodIds": 65535,
+    "maxFieldIds": 65535,
+    "maxTypeIds": 65535,
+    "maxStringIds": 65535,
+    "mainDexKeepClasses": []
+  },
+  "report": {
+    "generateJson": true,
+    "generateText": true,
+    "generateCoverage": true,
+    "generateErrorLog": true
+  }
+}
