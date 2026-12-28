@@ -60,8 +60,8 @@ public final class MethodEmitter {
         // 在独立深拷贝上执行寄存器分配与合法化，避免污染上层缓存的 IR
         MethodIR working = methodIR.deepCopy();
         try {
-            // 若多 Pass 叠加导致虚拟寄存器号超过 8 位上限（255），自动切换线性扫描压缩寄存器以兼容 11x/22x 等 Dalvik 指令格式
-            boolean needsCompaction = working.getTotalVirtualRegisterSpace() > 255;
+            // 若多 Pass 叠加导致虚拟寄存器号接近或超过 8 位上限（预留合法化 6 个低位草稿槽），自动切换线性扫描压缩寄存器
+            boolean needsCompaction = working.getTotalVirtualRegisterSpace() > 240;
             RegisterAllocator allocator = (allocMode == ObfuscationConfig.RegisterAllocationMode.LINEAR_SCAN || needsCompaction)
                     ? new LinearScanAllocator()
                     : new PreserveLayoutAllocator();

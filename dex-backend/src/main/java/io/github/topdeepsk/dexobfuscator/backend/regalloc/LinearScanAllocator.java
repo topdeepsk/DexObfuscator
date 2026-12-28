@@ -81,6 +81,9 @@ public final class LinearScanAllocator implements RegisterAllocator {
         }
 
         List<int[]> mergedRanges = new ArrayList<>();
+        int firstParamReg = method.getParameterRegisters().isEmpty()
+                ? Integer.MAX_VALUE : method.getParameterRegisters().get(0);
+        int tailPinStart = Integer.MAX_VALUE;
         if (!rawRanges.isEmpty()) {
             rawRanges.sort(Comparator.comparingInt(a -> a[0]));
             int[] curRange = new int[]{rawRanges.get(0)[0], rawRanges.get(0)[1]};
@@ -94,13 +97,39 @@ public final class LinearScanAllocator implements RegisterAllocator {
                 }
             }
             mergedRanges.add(curRange);
-            // 若任意 range 区间触及参数寄存器区，则安全回退以维持局部与参数跨界连续性
+            // 区分三类 range 区间：
+            // 1. 纯参数区间（全部在 paramSet 内）：参数末尾对齐天然保持连续，无需额外钉住；
+            // 2. 跨局部与参数边界区间：将 [rg[0] .. firstParamReg-1] 钉住紧贴参数区之前，保持跨界连续性；
+            // 3. 纯局部区间：钉住为帧头连续物理槽位，其余所有非 range 局部变量照常线性扫描压缩。
+            List<int[]> localOnlyRanges = new ArrayList<>();
             for (int[] rg : mergedRanges) {
+                boolean touchesParam = false;
+                boolean touchesLocal = false;
                 for (int r = rg[0]; r <= rg[1]; r++) {
                     if (paramSet.contains(r)) {
-                        return fallbackAllocator.allocate(method);
+                        touchesParam = true;
+                    } else {
+                        touchesLocal = true;
                     }
                 }
+                if (touchesParam && touchesLocal) {
+                    tailPinStart = Math.min(tailPinStart, rg[0]);
+                } else if (touchesLocal) {
+                    localOnlyRanges.add(rg);
+                }
+            }
+            // 若 tailPinStart 有效，把落入 [tailPinStart .. firstParamReg-1] 的纯局部 range 合并进尾部钉住区
+            mergedRanges.clear();
+            for (int[] rg : localOnlyRanges) {
+                if (rg[1] >= tailPinStart) {
+                    tailPinStart = Math.min(tailPinStart, rg[0]);
+                } else {
+                    mergedRanges.add(rg);
+                }
+            }
+            // 若存在紧邻 tailPinStart 的宽寄存器高槽，向下对齐避免拆开宽寄存器
+            while (tailPinStart < firstParamReg && wideHighRegs.contains(tailPinStart) && tailPinStart > 0) {
+                tailPinStart--;
             }
         }
 
@@ -120,7 +149,7 @@ public final class LinearScanAllocator implements RegisterAllocator {
             }
         }
 
-        // 先为所有 range 连续组分配专属物理连续槽位，绝不被非 range 局部变量复用
+        // 先为纯局部 range 连续组分配专属物理连续槽位，绝不被非 range 局部变量复用
         Map<Integer, Integer> virtualToPhysical = new LinkedHashMap<>();
         Set<Integer> rangePinnedRegs = new LinkedHashSet<>();
         int nextFreeSlot = 0;
@@ -133,6 +162,13 @@ public final class LinearScanAllocator implements RegisterAllocator {
             nextFreeSlot += (rg[1] - rg[0] + 1);
         }
         int pinnedEndSlot = nextFreeSlot;
+
+        // 标记尾部跨界钉住区 [tailPinStart .. firstParamReg-1]，留待线性扫描结束后紧贴参数区放置
+        if (tailPinStart < firstParamReg) {
+            for (int r = tailPinStart; r < firstParamReg; r++) {
+                rangePinnedRegs.add(r);
+            }
+        }
 
         // 收集所有非参数、非宽寄存器高半槽、非 range 钉住槽的局部活跃区间
         List<LivenessAnalyzer.LiveInterval> localIntervals = new ArrayList<>();
@@ -154,7 +190,8 @@ public final class LinearScanAllocator implements RegisterAllocator {
         for (LivenessAnalyzer.LiveInterval cur : localIntervals) {
             int reg = cur.getRegister();
             boolean wide = cur.isWide() || wideLowRegs.contains(reg);
-            String tag = regKindTag.getOrDefault(reg, "MIXED");
+            // 不可达干扰块中的未定类型非宽临时寄存器默认按 PRIM 处理，允许正常复用释放槽位
+            String tag = regKindTag.getOrDefault(reg, wide ? "WIDE" : "PRIM");
 
             // 过期已结束的活跃区间
             active.removeIf(entry -> {
@@ -194,6 +231,13 @@ public final class LinearScanAllocator implements RegisterAllocator {
                 usedSlots.add(chosenSlot + 1);
             }
             active.add(new ActiveEntry(chosenSlot, cur.getEndPoint(), wide));
+        }
+
+        // 放置尾部跨界钉住区 [tailPinStart .. firstParamReg-1]，紧邻参数区之前保持跨界 range 连续
+        if (tailPinStart < firstParamReg) {
+            for (int r = tailPinStart; r < firstParamReg; r++) {
+                virtualToPhysical.put(r, nextFreeSlot++);
+            }
         }
 
         // 将所有参数严格按原顺序映射至帧末尾 [nextFreeSlot, nextFreeSlot + insSize - 1]
