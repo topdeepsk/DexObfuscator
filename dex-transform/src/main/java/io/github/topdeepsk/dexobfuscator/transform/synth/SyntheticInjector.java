@@ -62,6 +62,20 @@ public final class SyntheticInjector {
             "java", "javax", "android", "androidx", "kotlin", "kotlinx", "dalvik", "sun", "com", "org", "io", "net"
     );
 
+    /**
+     * DEX SimpleName 规范合法区间（U+2030..U+D7FF、U+E000..U+FFEF）内的零宽不可见字符字典。
+     * 刻意避开 DEX 规范禁止的 U+2000..U+200F（如 U+200B/U+200C/U+200D）与 U+2028..U+202F，
+     * 确保 ART dex_file_verifier 100% 通过且在反编译器中具有极强视觉干扰性。
+     */
+    private static final char[] ZERO_WIDTH_ALPHABET = new char[] {
+            '\u2060', // WORD JOINER
+            '\u2061', // FUNCTION APPLICATION
+            '\u2062', // INVISIBLE TIMES
+            '\u2063', // INVISIBLE SEPARATOR
+            '\u2064', // INVISIBLE PLUS
+            '\uFEFF'  // ZERO WIDTH NO-BREAK SPACE
+    };
+
     private final ApplicationIR application;
     private final ObfuscationConfig config;
     private final DeterministicRandom random;
@@ -1635,31 +1649,17 @@ public final class SyntheticInjector {
     }
 
     private String generateRandomPackagePrefix() {
-        String seg1;
-        do {
-            seg1 = randomLowerSegment(3 + random.nextInt(3));
-        } while (JAVA_KEYWORDS.contains(seg1) || RESERVED_TOP_PACKAGES.contains(seg1));
+        String seg1 = randomZeroWidthSegment(4 + random.nextInt(4));
         String seg2;
         do {
-            seg2 = randomLowerSegment(3 + random.nextInt(3));
-        } while (JAVA_KEYWORDS.contains(seg2) || seg2.equals(seg1));
+            seg2 = randomZeroWidthSegment(4 + random.nextInt(4));
+        } while (seg2.equals(seg1));
         return "L" + seg1 + "/" + seg2 + "/";
     }
 
     private String nextRandomClassType() {
-        final String upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        final String alnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         while (true) {
-            int len = 3 + random.nextInt(4);
-            StringBuilder sb = new StringBuilder(len);
-            sb.append(upper.charAt(random.nextInt(upper.length())));
-            for (int i = 1; i < len; i++) {
-                sb.append(alnum.charAt(random.nextInt(alnum.length())));
-            }
-            String simpleName = sb.toString();
-            if (JAVA_KEYWORDS.contains(simpleName)) {
-                continue;
-            }
+            String simpleName = randomZeroWidthSegment(4 + random.nextInt(5));
             String descriptor = synthPackagePrefix + simpleName + ";";
             if (usedClassNames.add(descriptor) && application.findClass(descriptor) == null) {
                 return descriptor;
@@ -1668,20 +1668,9 @@ public final class SyntheticInjector {
     }
 
     private String nextRandomMemberName(String classKey) {
-        final String lower = "abcdefghijklmnopqrstuvwxyz";
-        final String alnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         Set<String> used = usedMemberNamesByClass.computeIfAbsent(classKey, k -> new HashSet<>());
         while (true) {
-            int len = 3 + random.nextInt(3);
-            StringBuilder sb = new StringBuilder(len);
-            sb.append(lower.charAt(random.nextInt(lower.length())));
-            for (int i = 1; i < len; i++) {
-                sb.append(alnum.charAt(random.nextInt(alnum.length())));
-            }
-            String name = sb.toString();
-            if (JAVA_KEYWORDS.contains(name) || "fillInStackTrace".equals(name)) {
-                continue;
-            }
+            String name = randomZeroWidthSegment(4 + random.nextInt(5));
             if (used.add(name)) {
                 return name;
             }
@@ -1709,10 +1698,10 @@ public final class SyntheticInjector {
         return freshName;
     }
 
-    private String randomLowerSegment(int length) {
+    private String randomZeroWidthSegment(int length) {
         StringBuilder sb = new StringBuilder(length);
         for (int i = 0; i < length; i++) {
-            sb.append((char) ('a' + random.nextInt(26)));
+            sb.append(ZERO_WIDTH_ALPHABET[random.nextInt(ZERO_WIDTH_ALPHABET.length)]);
         }
         return sb.toString();
     }
