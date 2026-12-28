@@ -42,8 +42,9 @@ public final class MethodEmitter {
             ObfuscationConfig.RegisterAllocationMode allocMode,
             boolean preserveDebugInfo
     ) {
-        List<ImmutableMethodParameter> params = buildParameters(methodIR);
-        if (!methodIR.hasImplementation() || methodIR.isAbstract() || methodIR.isNative()) {
+        boolean noBody = !methodIR.hasImplementation() || methodIR.isAbstract() || methodIR.isNative();
+        List<ImmutableMethodParameter> params = buildParameters(methodIR, noBody);
+        if (noBody) {
             return new ImmutableMethod(
                     methodIR.getDefiningClass(),
                     methodIR.getName(),
@@ -59,7 +60,9 @@ public final class MethodEmitter {
         // 在独立深拷贝上执行寄存器分配与合法化，避免污染上层缓存的 IR
         MethodIR working = methodIR.deepCopy();
         try {
-            RegisterAllocator allocator = (allocMode == ObfuscationConfig.RegisterAllocationMode.LINEAR_SCAN)
+            // 若多 Pass 叠加导致虚拟寄存器号超过 8 位上限（255），自动切换线性扫描压缩寄存器以兼容 11x/22x 等 Dalvik 指令格式
+            boolean needsCompaction = working.getTotalVirtualRegisterSpace() > 255;
+            RegisterAllocator allocator = (allocMode == ObfuscationConfig.RegisterAllocationMode.LINEAR_SCAN || needsCompaction)
                     ? new LinearScanAllocator()
                     : new PreserveLayoutAllocator();
             RegisterAllocator.AllocationResult allocResult = allocator.allocate(working);
@@ -127,11 +130,12 @@ public final class MethodEmitter {
         }
     }
 
-    private static List<ImmutableMethodParameter> buildParameters(MethodIR methodIR) {
+    private static List<ImmutableMethodParameter> buildParameters(MethodIR methodIR, boolean stripParamNames) {
         List<ImmutableMethodParameter> params = new ArrayList<>();
         if (!methodIR.getRawParameters().isEmpty() && methodIR.getRawParameters().size() == methodIR.getParameterTypes().size()) {
             for (MethodParameter mp : methodIR.getRawParameters()) {
-                params.add(new ImmutableMethodParameter(mp.getType(), mp.getAnnotations(), mp.getName()));
+                // abstract/native 无方法体方法禁止写入参数调试名，否则 dexlib2 DexPool 会强行生成 registers_size=0 的非法空 code_item
+                params.add(new ImmutableMethodParameter(mp.getType(), mp.getAnnotations(), stripParamNames ? null : mp.getName()));
             }
         } else {
             for (String pt : methodIR.getParameterTypes()) {

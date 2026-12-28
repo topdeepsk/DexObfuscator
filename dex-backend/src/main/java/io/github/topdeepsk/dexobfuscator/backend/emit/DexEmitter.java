@@ -31,7 +31,21 @@ public final class DexEmitter {
         ObfuscationConfig.RegisterAllocationMode mode = config.getRegisterAllocationMode();
         boolean preserveDebug = config.isPreserveDebugInfo();
 
+        // 若流水线中存在已修改或合成类（混淆模式），未修改的原始第三方/系统类直接零损耗透传 rawClassDef，
+        // 仅对已修改的目标类与合成类执行完整 IR->DEX 重发射；零修改的 roundtrip 模式仍全量走 MethodEmitter。
+        boolean anyModified = false;
+        for (ClassIR c : appIR.getClasses()) {
+            if (c.isModified() || c.isSynthetic()) {
+                anyModified = true;
+                break;
+            }
+        }
+
         for (ClassIR classIR : appIR.getClasses()) {
+            if (anyModified && !classIR.isModified() && !classIR.isSynthetic() && classIR.getRawClassDef() != null) {
+                result.add(classIR.getRawClassDef());
+                continue;
+            }
             List<Method> emittedMethods = new ArrayList<>(classIR.getMethods().size());
             for (MethodIR methodIR : classIR.getMethods()) {
                 emittedMethods.add(MethodEmitter.emit(methodIR, mode, preserveDebug));

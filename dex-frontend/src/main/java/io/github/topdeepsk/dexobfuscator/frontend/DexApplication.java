@@ -19,6 +19,7 @@ public final class DexApplication {
     private final List<DexUnit> units;
     private final List<DexClassInfo> allClasses;
     private final Map<String, DexClassInfo> classIndex;
+    private final List<String> duplicateSkippedClasses;
     private final DexVersionInfo mergedVersionInfo;
 
     public DexApplication(Path sourcePath, boolean multiDex, List<DexUnit> units) {
@@ -28,6 +29,7 @@ public final class DexApplication {
 
         List<DexClassInfo> classes = new ArrayList<>();
         Map<String, DexClassInfo> map = new LinkedHashMap<>();
+        List<String> duplicates = new ArrayList<>();
         int maxDexVersion = 35;
         int maxApi = 21;
         boolean hasInvokeCustom = false;
@@ -42,13 +44,18 @@ public final class DexApplication {
             hasInvokePoly |= vi.hasInvokePolymorphic();
             hasMethodHandles |= vi.hasMethodHandles();
             for (DexClassInfo cls : unit.getClasses()) {
-                classes.add(cls);
-                map.putIfAbsent(cls.getType(), cls);
+                // 严格遵循 Android MultiDex 按 classes.dex -> classes2.dex... 顺序加载规则：同名类仅首次加载生效，后加载者跳过
+                if (map.putIfAbsent(cls.getType(), cls) == null) {
+                    classes.add(cls);
+                } else {
+                    duplicates.add(cls.getType() + "（来自 " + unit.getEntryName() + "）");
+                }
             }
         }
 
         this.allClasses = Collections.unmodifiableList(classes);
         this.classIndex = Collections.unmodifiableMap(map);
+        this.duplicateSkippedClasses = Collections.unmodifiableList(duplicates);
         this.mergedVersionInfo = new DexVersionInfo(maxDexVersion, maxApi, hasInvokeCustom, hasInvokePoly, hasMethodHandles);
     }
 
@@ -66,6 +73,10 @@ public final class DexApplication {
 
     public List<DexClassInfo> getAllClasses() {
         return allClasses;
+    }
+
+    public List<String> getDuplicateSkippedClasses() {
+        return duplicateSkippedClasses;
     }
 
     public DexClassInfo findClass(String typeDescriptor) {

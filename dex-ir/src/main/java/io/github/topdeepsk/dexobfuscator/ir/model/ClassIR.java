@@ -24,6 +24,7 @@ public final class ClassIR {
     private final List<MethodIR> methods;
     private final ClassDef rawClassDef;
     private boolean synthetic;
+    private boolean modified;
 
     public ClassIR(
             String type,
@@ -92,6 +93,17 @@ public final class ClassIR {
 
     public void setSynthetic(boolean synthetic) {
         this.synthetic = synthetic;
+        if (synthetic) {
+            this.modified = true;
+        }
+    }
+
+    public boolean isModified() {
+        return modified;
+    }
+
+    public void markModified() {
+        this.modified = true;
     }
 
     /**
@@ -117,5 +129,6 @@ public final class ClassIR {
      */
     public void replaceMethod(int index, MethodIR newMethod) {
         methods.set(index, newMethod);
+        this.modified = true;
     }
 }

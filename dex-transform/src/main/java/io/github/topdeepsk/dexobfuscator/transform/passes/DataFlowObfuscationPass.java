@@ -1,0 +1,226 @@
+package io.github.topdeepsk.dexobfuscator.transform.passes;
+
+import com.android.tools.smali.dexlib2.Opcode;
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
+import com.android.tools.smali.dexlib2.iface.reference.StringReference;
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference;
+import io.github.topdeepsk.dexobfuscator.analysis.dataflow.DefUseAnalysis;
+import io.github.topdeepsk.dexobfuscator.analysis.dataflow.ReachingDefinitions;
+import io.github.topdeepsk.dexobfuscator.analysis.type.TypeAnalysisResult;
+import io.github.topdeepsk.dexobfuscator.core.config.ObfuscationConfig;
+import io.github.topdeepsk.dexobfuscator.core.random.DeterministicRandom;
+import io.github.topdeepsk.dexobfuscator.ir.model.BasicBlock;
+import io.github.topdeepsk.dexobfuscator.ir.model.ClassIR;
+import io.github.topdeepsk.dexobfuscator.ir.model.FusedInvoke;
+import io.github.topdeepsk.dexobfuscator.ir.model.InstructionIR;
+import io.github.topdeepsk.dexobfuscator.ir.model.MethodIR;
+import io.github.topdeepsk.dexobfuscator.ir.semantics.InstructionCategory;
+import io.github.topdeepsk.dexobfuscator.transform.framework.MethodPass;
+import io.github.topdeepsk.dexobfuscator.transform.framework.PassConfiguration;
+import io.github.topdeepsk.dexobfuscator.transform.framework.PassContext;
+import io.github.topdeepsk.dexobfuscator.transform.framework.PassResult;
+import io.github.topdeepsk.dexobfuscator.transform.framework.PreservedAnalyses;
+import io.github.topdeepsk.dexobfuscator.transform.primitives.AffineCodec;
+import io.github.topdeepsk.dexobfuscator.transform.primitives.CryptoPrimitives;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * 数据流混淆 Pass（DataFlowObfuscationPass）：
+ * 1. 字符串常量加密：将 const-string 替换为滚动异或密文 + 运行时解密调用；
+ * 2. 整型/长整型常量拆分：基于 TypeAnalysis 严格排除 ZERO/NULL 后，将非零 int 与 long 常量拆分为等价算术/异或组合；
+ * 3. 局部闭合纯 int 变量仿射编码：基于 DefUseAnalysis 与 TypeAnalysis，对单块内局部闭合纯整型定值-使用对施加仿射编解码。
+ */
+public final class DataFlowObfuscationPass implements MethodPass {
+
+    public static final String NAME = "data-flow-obfuscation";
+
+    @Override
+    public String getName() {
+        return NAME;
+    }
+
+    @Override
+    public String getDescription() {
+        return "执行字符串运行时加密、整型/长整型常量拆分及局部纯整型变量仿射编码";
+    }
+
+    @Override
+    public PassConfiguration getConfiguration(ObfuscationConfig config) {
+        return new PassConfiguration(config.getPasses().getDataFlowObfuscation());
+    }
+
+    @Override
+    public PassResult runOnMethod(ClassIR classIR, MethodIR methodIR, PassContext context) {
+        PassConfiguration cfg = getConfiguration(context.getConfig());
+        DeterministicRandom rng = context.deriveRandom(NAME, methodIR.getSignature());
+        TypeAnalysisResult typeRes = context.getAnalysisManager().getTypeAnalysis(methodIR);
+        DefUseAnalysis defUse = context.getAnalysisManager().getDefUse(methodIR);
+
+        int transformed = 0;
+
+        // 1. 先执行局部闭合纯 int 变量仿射编码（在修改指令下标前采集一次即可）
+        transformed += applyLocalAffineEncoding(methodIR, typeRes, defUse, cfg, rng);
+
+        // 2. 执行字符串加密与整型/长整型常量拆分
+        TypeAnalysisResult freshTypes = transformed > 0
+                ? context.getAnalysisManager().getTypeAnalyzer().analyzeOnIR(methodIR)
+                : typeRes;
+
+        for (BasicBlock block : methodIR.getBasicBlocks()) {
+            List<InstructionIR> instrs = block.getInstructions();
+            List<InstructionIR> rewritten = new ArrayList<>(instrs.size() * 2);
+
+            for (int i = 0; i < instrs.size(); i++) {
+                InstructionIR instr = instrs.get(i);
+                Opcode op = instr.getOpcode();
+
+                // (a) 字符串加密
+                if ((op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO)
+                        && instr.getReference() instanceof StringReference sr
+                        && !sr.getString().isEmpty()
+                        && rng.chance(cfg.getProbability())) {
+                    int dstReg = instr.getRegisters().get(0);
+                    int key = rng.nextInt();
+                    String encrypted = CryptoPrimitives.encryptString(sr.getString(), key);
+                    int rEnc = methodIR.allocateVirtualRegister(false);
+                    int rKey = methodIR.allocateVirtualRegister(false);
+                    MethodReference decryptRef = context.getSyntheticInjector().ensureStringDecryptor();
+
+                    rewritten.add(InstructionIR.withReference(
+                            Opcode.CONST_STRING, new ImmutableStringReference(encrypted), rEnc
+                    ));
+                    rewritten.add(InstructionIR.constInt(rKey, key));
+                    InstructionIR call = InstructionIR.withReference(Opcode.INVOKE_STATIC, decryptRef, rEnc, rKey);
+                    call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, dstReg, -1));
+                    rewritten.add(call);
+                    transformed++;
+                    continue;
+                }
+
+                // (b) 32 位非零纯整型常量拆分（严格避开 ZERO/NULL 歧义常量）
+                if ((op == Opcode.CONST_4 || op == Opcode.CONST_16 || op == Opcode.CONST)
+                        && instr.getNarrowLiteral() != 0
+                        && freshTypes.isStrictlyIntAfter(block.getId(), i, instr.getRegisters().get(0))
+                        && rng.chance(cfg.getProbability())) {
+                    int dst = instr.getRegisters().get(0);
+                    int val = instr.getNarrowLiteral();
+                    int mask = rng.nextInt();
+                    if (mask == 0) {
+                        mask = 0x5A3C96E1;
+                    }
+                    int t1 = methodIR.allocateVirtualRegister(false);
+                    int t2 = methodIR.allocateVirtualRegister(false);
+                    if (rng.nextBoolean()) {
+                        // val = (val ^ mask) ^ mask
+                        rewritten.add(InstructionIR.constInt(t1, val ^ mask));
+                        rewritten.add(InstructionIR.constInt(t2, mask));
+                        rewritten.add(InstructionIR.simple(Opcode.XOR_INT, dst, t1, t2));
+                    } else {
+                        // val = (val - mask) + mask
+                        rewritten.add(InstructionIR.constInt(t1, val - mask));
+                        rewritten.add(InstructionIR.constInt(t2, mask));
+                        rewritten.add(InstructionIR.simple(Opcode.ADD_INT, dst, t1, t2));
+                    }
+                    transformed++;
+                    continue;
+                }
+
+                // (c) 64 位长整型常量拆分
+                if ((op == Opcode.CONST_WIDE_16 || op == Opcode.CONST_WIDE_32 || op == Opcode.CONST_WIDE)
+                        && instr.getWideLiteral() != 0L
+                        && rng.chance(cfg.getProbability())) {
+                    int dst = instr.getRegisters().get(0);
+                    long val = instr.getWideLiteral();
+                    long mask = rng.nextLong();
+                    if (mask == 0L) {
+                        mask = 0x13579BDF2468ACE1L;
+                    }
+                    int t1 = methodIR.allocateVirtualRegister(true);
+                    int t2 = methodIR.allocateVirtualRegister(true);
+                    rewritten.add(InstructionIR.constWide(t1, val ^ mask));
+                    rewritten.add(InstructionIR.constWide(t2, mask));
+                    rewritten.add(InstructionIR.simple(Opcode.XOR_LONG, dst, t1, t2));
+                    transformed++;
+                    continue;
+                }
+
+                rewritten.add(instr);
+            }
+
+            if (rewritten.size() != instrs.size()) {
+                instrs.clear();
+                instrs.addAll(rewritten);
+            }
+        }
+
+        if (transformed == 0) {
+            return PassResult.unchanged("未命中可变换的数据流目标");
+        }
+        return PassResult.changed(transformed, PreservedAnalyses.preserveControlFlow(), "完成 " + transformed + " 处数据流混淆");
+    }
+
+    /**
+     * 对单基本块内闭合的纯整型局部变量（恰好 1 个定值与 1 个同块消费点）施加仿射编解码。
+     */
+    private int applyLocalAffineEncoding(
+            MethodIR methodIR,
+            TypeAnalysisResult typeRes,
+            DefUseAnalysis defUse,
+            PassConfiguration cfg,
+            DeterministicRandom rng
+    ) {
+        int count = 0;
+        for (ReachingDefinitions.DefinitionSite def : defUse.getReachingDefinitions().getDefinitions()) {
+            if (def.blockId() < 0 || methodIR.isParameterRegister(def.register()) || methodIR.getWideRegisters().contains(def.register())) {
+                continue;
+            }
+            Set<DefUseAnalysis.UseSite> uses = defUse.getUses(def);
+            if (uses.size() != 1) {
+                continue;
+            }
+            DefUseAnalysis.UseSite use = uses.iterator().next();
+            if (use.blockId() != def.blockId() || use.instructionIndex() <= def.instructionIndex()) {
+                continue;
+            }
+            // 确保该 UseSite 仅由当前 def 唯一到达
+            if (defUse.getDefinitionsForUse(use).size() != 1) {
+                continue;
+            }
+            if (!typeRes.isStrictlyIntAfter(def.blockId(), def.instructionIndex(), def.register())
+                    || !typeRes.isStrictlyIntBefore(use.blockId(), use.instructionIndex(), use.register())) {
+                continue;
+            }
+            BasicBlock block = methodIR.getBlockById(def.blockId());
+            if (block == null || def.instructionIndex() >= block.getInstructions().size()
+                    || use.instructionIndex() >= block.getInstructions().size()) {
+                continue;
+            }
+            InstructionIR defInstr = block.getInstructions().get(def.instructionIndex());
+            InstructionIR useInstr = block.getInstructions().get(use.instructionIndex());
+            if (defInstr.hasFusedMoveResult() || useInstr.isRange()
+                    || defInstr.getOpcodeInfo().getCategory() == InstructionCategory.INVOKE
+                    || useInstr.getOpcode() == Opcode.MOVE_EXCEPTION) {
+                continue;
+            }
+            if (!rng.chance(cfg.getProbability() * 0.5)) {
+                continue;
+            }
+
+            // 在定值指令后插入仿射编码，在使用指令前插入仿射解码，全程语义严格等价
+            int reg = def.register();
+            int a = rng.nextOddMultiplier32();
+            int b = rng.nextInt();
+            List<InstructionIR> decodeSeq = AffineCodec.emitDecodeInt32(methodIR, reg, reg, a, b);
+            List<InstructionIR> encodeSeq = AffineCodec.emitEncodeInt32(methodIR, reg, reg, a, b);
+
+            block.getInstructions().addAll(use.instructionIndex(), decodeSeq);
+            block.getInstructions().addAll(def.instructionIndex() + 1, encodeSeq);
+            count++;
+            break; // 每方法一次保守施加，防止后续下标漂移
+        }
+        return count;
+    }
+}
