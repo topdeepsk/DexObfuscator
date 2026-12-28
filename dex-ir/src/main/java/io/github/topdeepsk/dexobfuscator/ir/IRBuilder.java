@@ -18,6 +18,7 @@ import io.github.topdeepsk.dexobfuscator.frontend.DexApplication;
 import io.github.topdeepsk.dexobfuscator.frontend.DexClassInfo;
 import io.github.topdeepsk.dexobfuscator.frontend.DexFieldInfo;
 import io.github.topdeepsk.dexobfuscator.frontend.DexMethodInfo;
+import io.github.topdeepsk.dexobfuscator.frontend.ScopeFilter;
 import io.github.topdeepsk.dexobfuscator.ir.cfg.ControlFlowGraph;
 import io.github.topdeepsk.dexobfuscator.ir.cfg.ControlFlowGraphBuilder;
 import io.github.topdeepsk.dexobfuscator.ir.model.ApplicationIR;
@@ -59,11 +60,46 @@ public final class IRBuilder {
      * @return 构建完成的 ApplicationIR
      */
     public static ApplicationIR build(DexApplication app, DiagnosticCollector diagnostics) {
+        return build(app, null, diagnostics);
+    }
+
+    /**
+     * 按作用域过滤器选择性提升 ApplicationIR：
+     * 命中过滤器的目标类完整提升全部方法 IR；未命中的第三方/系统类仅构建轻量类壳（保留 rawClassDef 与继承元数据），
+     * 从而在大型 MultiDex APK 上大幅降低内存占用与构建耗时，并在后端零损耗透传。
+     *
+     * @param app         前端只读应用视图
+     * @param scopeFilter 作用域过滤器（为 null 时全量提升所有类）
+     * @param diagnostics 诊断收集器（可空）
+     * @return 构建完成的 ApplicationIR
+     */
+    public static ApplicationIR build(DexApplication app, ScopeFilter scopeFilter, DiagnosticCollector diagnostics) {
         ApplicationIR appIR = new ApplicationIR(app, app.getMergedVersionInfo());
         for (DexClassInfo clsInfo : app.getAllClasses()) {
-            appIR.addClass(buildClass(clsInfo, diagnostics));
+            if (scopeFilter == null || scopeFilter.shouldProcessClass(clsInfo)) {
+                appIR.addClass(buildClass(clsInfo, diagnostics));
+            } else {
+                appIR.addClass(buildStubClass(clsInfo));
+            }
         }
         return appIR;
+    }
+
+    private static ClassIR buildStubClass(DexClassInfo clsInfo) {
+        List<Field> fields = new ArrayList<>();
+        for (DexFieldInfo fi : clsInfo.getFields()) {
+            fields.add(fi.getRawField());
+        }
+        return new ClassIR(
+                clsInfo.getType(),
+                clsInfo.getAccessFlags(),
+                clsInfo.getSuperclass(),
+                clsInfo.getInterfaces(),
+                clsInfo.getSourceFile(),
+                clsInfo.getRawClassDef().getAnnotations(),
+                fields,
+                clsInfo.getRawClassDef()
+        );
     }
 
     /**

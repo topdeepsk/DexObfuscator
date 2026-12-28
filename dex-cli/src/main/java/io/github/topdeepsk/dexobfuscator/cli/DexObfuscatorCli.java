@@ -12,6 +12,7 @@ import io.github.topdeepsk.dexobfuscator.core.diagnostic.DiagnosticCollector;
 import io.github.topdeepsk.dexobfuscator.core.diagnostic.DiagnosticItem;
 import io.github.topdeepsk.dexobfuscator.frontend.DexApplication;
 import io.github.topdeepsk.dexobfuscator.frontend.MultiDexLoader;
+import io.github.topdeepsk.dexobfuscator.frontend.ScopeFilter;
 import io.github.topdeepsk.dexobfuscator.ir.IRBuilder;
 import io.github.topdeepsk.dexobfuscator.ir.cfg.ControlFlowEdge;
 import io.github.topdeepsk.dexobfuscator.ir.cfg.ControlFlowGraph;
@@ -238,7 +239,8 @@ public final class DexObfuscatorCli implements Callable<Integer> {
                 DiagnosticCollector diagnostics = new DiagnosticCollector();
 
                 DexApplication app = MultiDexLoader.load(input, diagnostics);
-                ApplicationIR appIR = IRBuilder.build(app, diagnostics);
+                ScopeFilter scopeFilter = new ScopeFilter(effectiveConfig.getFilter());
+                ApplicationIR appIR = IRBuilder.build(app, scopeFilter, diagnostics);
 
                 PassContext context = new PassContext(effectiveConfig, appIR, diagnostics);
                 PassManager passManager = ObfuscationPipelineFactory.createDefaultPipeline(IRVerifier::verifyMethod);
