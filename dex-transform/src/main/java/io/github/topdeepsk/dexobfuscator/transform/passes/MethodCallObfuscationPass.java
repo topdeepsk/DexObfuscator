@@ -5,6 +5,7 @@ import com.android.tools.smali.dexlib2.iface.reference.CallSiteReference;
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableTypeReference;
+import io.github.topdeepsk.dexobfuscator.analysis.loop.LoopNestTree;
 import io.github.topdeepsk.dexobfuscator.core.config.ObfuscationConfig;
 import io.github.topdeepsk.dexobfuscator.core.random.DeterministicRandom;
 import io.github.topdeepsk.dexobfuscator.core.util.DexTypeUtils;
@@ -56,6 +57,9 @@ public final class MethodCallObfuscationPass implements MethodPass {
         DeterministicRandom rng = context.deriveRandom(NAME, methodIR.getSignature());
 
         ObfuscationConfig.CallObfuscationMode mode = resolveMode(cfg.getMode(), context);
+        LoopNestTree loops = cfg.getIntensity() >= 2
+                ? context.getAnalysisManager().getLoopNestTree(methodIR)
+                : null;
         int transformed = 0;
 
         for (BasicBlock block : methodIR.getBasicBlocks()) {
@@ -128,9 +132,11 @@ public final class MethodCallObfuscationPass implements MethodPass {
                     }
                     transformed++;
                 } else if (cfg.getIntensity() >= 2) {
-                    // 高强度 TRAMPOLINE 模式：写入全局不变量状态字段后再进入带状态门控的跳板分发方法
+                    // 高强度 TRAMPOLINE 模式：循环外启用 2~3 层跨类状态门控接力跳板，循环内维持 1 层控制开销
+                    boolean inLoop = loops != null && loops.getLoopDepth(block.getId()) > 0;
+                    int relayDepth = inLoop ? 1 : (2 + rng.nextInt(2));
                     SyntheticInjector.IndirectCallPlan gated = context.getSyntheticInjector()
-                            .registerStateGatedTrampoline(target, op, rng);
+                            .registerMultiLayerTrampoline(target, op, relayDepth, rng);
                     int vState = methodIR.allocateVirtualRegister(false);
                     int inserted = 0;
                     for (SyntheticInjector.StateFieldSpec spec : gated.requiredWrites()) {

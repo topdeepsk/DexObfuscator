@@ -273,6 +273,10 @@ public final class ControlFlowFlatteningPass implements MethodPass {
         int stateReg = method.allocateVirtualRegister(false);
         int keyReg = method.allocateVirtualRegister(false);
         boolean dynamicStateUpdate = intensity >= 2;
+        boolean nestedDispatch = intensity >= 2 && originalBlocks.size() >= 4;
+        int outerReg = nestedDispatch ? method.allocateVirtualRegister(false) : -1;
+        io.github.topdeepsk.dexobfuscator.transform.synth.SyntheticInjector.StateFieldSpec hubField =
+                nestedDispatch ? context.getSyntheticInjector().pickRandomStateField(rng) : null;
 
         BasicBlock prologue;
         if (paramCopyBlock != null) {
@@ -309,67 +313,183 @@ public final class ControlFlowFlatteningPass implements MethodPass {
         if (dynamicStateUpdate) {
             prologue.addInstruction(InstructionIR.constInt(keyReg, 0));
         }
-        prologue.addInstruction(InstructionIR.constInt(stateReg, blockToState.get(entryBlock.getId())));
-        prologue.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
 
-        // 6. 构造主分发器 switch 指令，并在高强度模式下注入带副作用的不可达虚假 case 块干扰反编译
-        InstructionIR switchInstr = InstructionIR.simple(
-                useSparse ? Opcode.SPARSE_SWITCH : Opcode.PACKED_SWITCH, stateReg
-        );
-        List<SwitchCaseEntry> cases = new ArrayList<>();
-        for (BasicBlock b : originalBlocks) {
-            cases.add(new SwitchCaseEntry(blockToState.get(b.getId()), b.getId()));
-        }
-
+        // 5. 若启用双层嵌套分发器，按组划分基本块并构建 Level 1（外层）+ Level 2（子分发器）+ 虚假子分发器
+        Map<Integer, Integer> blockToOuterState = new HashMap<>();
+        List<BasicBlock> extraDispatcherBlocks = new ArrayList<>();
+        Map<Integer, BasicBlock> fallThroughBridgeMap = new HashMap<>();
         List<BasicBlock> decoyCaseBlocks = new ArrayList<>();
-        if (intensity >= 2) {
+
+        if (nestedDispatch) {
+            int numGroups = Math.min(4, Math.max(2, (originalBlocks.size() + 2) / 3));
+            int[] groupOuterKeys = new int[numGroups];
+            Set<Integer> usedOuterKeys = new HashSet<>();
+            List<List<BasicBlock>> groups = new ArrayList<>(numGroups);
+            for (int g = 0; g < numGroups; g++) {
+                int ok;
+                do {
+                    ok = rng.nextInt();
+                } while (!usedOuterKeys.add(ok));
+                groupOuterKeys[g] = ok;
+                groups.add(new ArrayList<>());
+            }
+            for (int i = 0; i < originalBlocks.size(); i++) {
+                int g = i % numGroups;
+                BasicBlock b = originalBlocks.get(i);
+                groups.get(g).add(b);
+                blockToOuterState.put(b.getId(), groupOuterKeys[g]);
+            }
+
+            // 序言写入 StateHub 真值，初始化外层与内层双状态寄存器
+            prologue.addInstruction(InstructionIR.constInt(keyReg, hubField.trueValue()));
+            prologue.addInstruction(InstructionIR.withReference(Opcode.SPUT, hubField.field(), keyReg));
+            prologue.addInstruction(InstructionIR.constInt(outerReg, blockToOuterState.get(entryBlock.getId())));
+            prologue.addInstruction(InstructionIR.constInt(stateReg, blockToState.get(entryBlock.getId())));
+            prologue.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+
             FieldReference stateField = context.getSyntheticInjector().ensureOpaqueStateField();
             FieldReference sinkField = context.getSyntheticInjector().ensureOpaqueSinkField();
-            int decoyCount = Math.min(4, intensity + 1);
-            int entryState = blockToState.get(entryBlock.getId());
-            int nextPackedKey = baseState + originalBlocks.size();
-            for (int d = 0; d < decoyCount; d++) {
-                int decoyKey;
-                if (!useSparse) {
-                    decoyKey = nextPackedKey++;
-                    usedStates.add(decoyKey);
-                } else {
-                    do {
-                        decoyKey = rng.nextInt();
-                    } while (!usedStates.add(decoyKey));
+            int entryOuter = blockToOuterState.get(entryBlock.getId());
+            int entryInner = blockToState.get(entryBlock.getId());
+
+            List<SwitchCaseEntry> outerCases = new ArrayList<>();
+            for (int g = 0; g < numGroups; g++) {
+                BasicBlock subDisp = method.createBasicBlock();
+                BasicBlock subFallback = method.createBasicBlock();
+                subFallback.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+
+                InstructionIR subSwitch = InstructionIR.simple(Opcode.SPARSE_SWITCH, stateReg);
+                List<SwitchCaseEntry> subCases = new ArrayList<>();
+                for (BasicBlock b : groups.get(g)) {
+                    subCases.add(new SwitchCaseEntry(blockToState.get(b.getId()), b.getId()));
                 }
-                BasicBlock decoyBlock = method.createBasicBlock();
-                int rTmp = method.allocateVirtualRegister(false);
-                decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SGET, stateField, rTmp));
-                decoyBlock.addInstruction(InstructionIR.simple(Opcode.XOR_INT, rTmp, rTmp, stateReg));
-                decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SPUT, sinkField, rTmp));
-                io.github.topdeepsk.dexobfuscator.transform.synth.SyntheticInjector.StateFieldSpec decoySpec =
-                        context.getSyntheticInjector().pickRandomStateField(rng);
-                decoyBlock.addInstruction(InstructionIR.constInt(rTmp, decoySpec.pickFakeValue(rng)));
-                decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SPUT, decoySpec.field(), rTmp));
-                emitStateTransition(decoyBlock.getInstructions(), stateReg, keyReg, decoyKey, entryState, true, rng);
+                // 每个真实子分发器附带 1 个带副作用的诱饵 case
+                int decoyKey;
+                do {
+                    decoyKey = rng.nextInt();
+                } while (!usedStates.add(decoyKey));
+                BasicBlock decoyBlock = buildDecoyCaseBlock(
+                        method, stateReg, outerReg, keyReg, hubField,
+                        decoyKey, groupOuterKeys[g], entryInner, entryOuter,
+                        stateField, sinkField, context, rng
+                );
                 decoyBlock.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
-                cases.add(new SwitchCaseEntry(decoyKey, decoyBlock.getId()));
+                subCases.add(new SwitchCaseEntry(decoyKey, decoyBlock.getId()));
                 decoyCaseBlocks.add(decoyBlock);
+
+                subCases.sort(Comparator.comparingInt(SwitchCaseEntry::getKey));
+                subSwitch.getSwitchCases().addAll(subCases);
+                subDisp.addInstruction(subSwitch);
+
+                outerCases.add(new SwitchCaseEntry(groupOuterKeys[g], subDisp.getId()));
+                extraDispatcherBlocks.add(subDisp);
+                fallThroughBridgeMap.put(subDisp.getId(), subFallback);
             }
+
+            // 额外注入 1~2 个完全虚假的 Level 2 子分发器，干扰静态控制流还原
+            int decoySubCount = Math.min(2, intensity - 1);
+            for (int ds = 0; ds < decoySubCount; ds++) {
+                int decoyOuterKey;
+                do {
+                    decoyOuterKey = rng.nextInt();
+                } while (!usedOuterKeys.add(decoyOuterKey));
+
+                BasicBlock decoySubDisp = method.createBasicBlock();
+                BasicBlock decoySubFallback = method.createBasicBlock();
+                decoySubFallback.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+
+                InstructionIR decoySubSwitch = InstructionIR.simple(Opcode.SPARSE_SWITCH, stateReg);
+                List<SwitchCaseEntry> dCases = new ArrayList<>();
+                for (int c = 0; c < 2; c++) {
+                    int dk;
+                    do {
+                        dk = rng.nextInt();
+                    } while (!usedStates.add(dk));
+                    BasicBlock db = buildDecoyCaseBlock(
+                            method, stateReg, outerReg, keyReg, hubField,
+                            dk, decoyOuterKey, entryInner, entryOuter,
+                            stateField, sinkField, context, rng
+                    );
+                    db.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+                    dCases.add(new SwitchCaseEntry(dk, db.getId()));
+                    decoyCaseBlocks.add(db);
+                }
+                dCases.sort(Comparator.comparingInt(SwitchCaseEntry::getKey));
+                decoySubSwitch.getSwitchCases().addAll(dCases);
+                decoySubDisp.addInstruction(decoySubSwitch);
+
+                outerCases.add(new SwitchCaseEntry(decoyOuterKey, decoySubDisp.getId()));
+                extraDispatcherBlocks.add(decoySubDisp);
+                fallThroughBridgeMap.put(decoySubDisp.getId(), decoySubFallback);
+            }
+
+            outerCases.sort(Comparator.comparingInt(SwitchCaseEntry::getKey));
+            InstructionIR outerSwitch = InstructionIR.simple(Opcode.SPARSE_SWITCH, outerReg);
+            outerSwitch.getSwitchCases().addAll(outerCases);
+            dispatcher.addInstruction(outerSwitch);
+            fallback.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+        } else {
+            prologue.addInstruction(InstructionIR.constInt(stateReg, blockToState.get(entryBlock.getId())));
+            prologue.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+
+            // 6. 单层主分发器 switch 指令（小方法或低强度模式）
+            InstructionIR switchInstr = InstructionIR.simple(
+                    useSparse ? Opcode.SPARSE_SWITCH : Opcode.PACKED_SWITCH, stateReg
+            );
+            List<SwitchCaseEntry> cases = new ArrayList<>();
+            for (BasicBlock b : originalBlocks) {
+                cases.add(new SwitchCaseEntry(blockToState.get(b.getId()), b.getId()));
+            }
+
+            if (intensity >= 2) {
+                FieldReference stateField = context.getSyntheticInjector().ensureOpaqueStateField();
+                FieldReference sinkField = context.getSyntheticInjector().ensureOpaqueSinkField();
+                int decoyCount = Math.min(4, intensity + 1);
+                int entryState = blockToState.get(entryBlock.getId());
+                int nextPackedKey = baseState + originalBlocks.size();
+                for (int d = 0; d < decoyCount; d++) {
+                    int decoyKey;
+                    if (!useSparse) {
+                        decoyKey = nextPackedKey++;
+                        usedStates.add(decoyKey);
+                    } else {
+                        do {
+                            decoyKey = rng.nextInt();
+                        } while (!usedStates.add(decoyKey));
+                    }
+                    BasicBlock decoyBlock = buildDecoyCaseBlock(
+                            method, stateReg, -1, keyReg, null,
+                            decoyKey, 0, entryState, 0,
+                            stateField, sinkField, context, rng
+                    );
+                    decoyBlock.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
+                    cases.add(new SwitchCaseEntry(decoyKey, decoyBlock.getId()));
+                    decoyCaseBlocks.add(decoyBlock);
+                }
+            }
+
+            cases.sort(Comparator.comparingInt(SwitchCaseEntry::getKey));
+            switchInstr.getSwitchCases().addAll(cases);
+            dispatcher.addInstruction(switchInstr);
+            // switch 默认 fall-through 到 fallback（循环回到 dispatcher，不会终止异常）
+            fallback.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
         }
 
-        cases.sort(Comparator.comparingInt(SwitchCaseEntry::getKey));
-        switchInstr.getSwitchCases().addAll(cases);
-        dispatcher.addInstruction(switchInstr);
-        // switch 默认 fall-through 到 fallback（循环回到 dispatcher，不会终止异常）
-        fallback.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
-
-        // 7. 改写每个原始块的终结转移：改为动态更新 stateReg（XOR/ADD 差分）并跳回 dispatcher
+        // 7. 改写每个原始块的终结转移：动态更新内层/外层状态（双层模式下外层与 StateHub 耦合）并跳回主分发器
         List<BasicBlock> extraBridgeBlocks = new ArrayList<>();
-        Map<Integer, BasicBlock> fallThroughBridgeMap = new HashMap<>();
         for (BasicBlock b : originalBlocks) {
             int curState = blockToState.get(b.getId());
+            int curOuter = nestedDispatch ? blockToOuterState.get(b.getId()) : 0;
             List<InstructionIR> instrs = b.getInstructions();
             if (instrs.isEmpty()) {
                 Integer ft = fallThroughMap.get(b.getId());
                 if (ft != null && blockToState.containsKey(ft)) {
-                    emitStateTransition(instrs, stateReg, keyReg, curState, blockToState.get(ft), dynamicStateUpdate, rng);
+                    emitFullStateTransition(
+                            instrs, stateReg, outerReg, keyReg, hubField,
+                            curState, blockToState.get(ft),
+                            curOuter, nestedDispatch ? blockToOuterState.get(ft) : 0,
+                            dynamicStateUpdate, rng
+                    );
                     instrs.add(InstructionIR.gotoBlock(dispatcher.getId()));
                 }
                 continue;
@@ -382,7 +502,12 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 Integer targetState = blockToState.get(targetId);
                 if (targetState != null) {
                     instrs.remove(instrs.size() - 1);
-                    emitStateTransition(instrs, stateReg, keyReg, curState, targetState, dynamicStateUpdate, rng);
+                    emitFullStateTransition(
+                            instrs, stateReg, outerReg, keyReg, hubField,
+                            curState, targetState,
+                            curOuter, nestedDispatch ? blockToOuterState.get(targetId) : 0,
+                            dynamicStateUpdate, rng
+                    );
                     instrs.add(InstructionIR.gotoBlock(dispatcher.getId()));
                 }
             } else if (last.getOpcodeInfo().getCategory() == InstructionCategory.CONDITIONAL_BRANCH) {
@@ -392,16 +517,26 @@ public final class ControlFlowFlatteningPass implements MethodPass {
                 Integer falseState = falseTargetId == null ? null : blockToState.get(falseTargetId);
 
                 if (trueState != null && falseState != null) {
-                    // 创建 true 桥接块：动态更新 stateReg -> trueState; goto dispatcher
+                    // 创建 true 桥接块：动态更新双状态 -> trueTarget; goto dispatcher
                     BasicBlock trueBridge = method.createBasicBlock();
-                    emitStateTransition(trueBridge.getInstructions(), stateReg, keyReg, curState, trueState, dynamicStateUpdate, rng);
+                    emitFullStateTransition(
+                            trueBridge.getInstructions(), stateReg, outerReg, keyReg, hubField,
+                            curState, trueState,
+                            curOuter, nestedDispatch ? blockToOuterState.get(trueTargetId) : 0,
+                            dynamicStateUpdate, rng
+                    );
                     trueBridge.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
                     extraBridgeBlocks.add(trueBridge);
 
                     // 修改条件分支指向 trueBridge；fall-through 路径动态更新 falseState 并跳回 dispatcher
                     last.setBranchTargetBlockId(trueBridge.getId());
                     BasicBlock falseBridge = method.createBasicBlock();
-                    emitStateTransition(falseBridge.getInstructions(), stateReg, keyReg, curState, falseState, dynamicStateUpdate, rng);
+                    emitFullStateTransition(
+                            falseBridge.getInstructions(), stateReg, outerReg, keyReg, hubField,
+                            curState, falseState,
+                            curOuter, nestedDispatch ? blockToOuterState.get(falseTargetId) : 0,
+                            dynamicStateUpdate, rng
+                    );
                     falseBridge.addInstruction(InstructionIR.gotoBlock(dispatcher.getId()));
                     extraBridgeBlocks.add(falseBridge);
                     // 用局部映射记录该块的必邻 fall-through 桥接块
@@ -410,14 +545,20 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             } else if (!last.getOpcodeInfo().getEffect().isTerminator()) {
                 Integer ft = fallThroughMap.get(b.getId());
                 if (ft != null && blockToState.containsKey(ft)) {
-                    emitStateTransition(instrs, stateReg, keyReg, curState, blockToState.get(ft), dynamicStateUpdate, rng);
+                    emitFullStateTransition(
+                            instrs, stateReg, outerReg, keyReg, hubField,
+                            curState, blockToState.get(ft),
+                            curOuter, nestedDispatch ? blockToOuterState.get(ft) : 0,
+                            dynamicStateUpdate, rng
+                    );
                     instrs.add(InstructionIR.gotoBlock(dispatcher.getId()));
                 }
             }
         }
 
-        // 8. 确定性打乱原始块与虚假 case 块物理顺序，同时保持条件分支块与其 falseBridge 严格物理相邻
+        // 8. 确定性打乱原始块、子分发器与虚假 case 块物理顺序，同时保持条件分支块/子分发器与其必邻块物理相邻
         List<BasicBlock> shuffled = new ArrayList<>(originalBlocks);
+        shuffled.addAll(extraDispatcherBlocks);
         shuffled.addAll(decoyCaseBlocks);
         Collections.shuffle(shuffled, new java.util.Random(rng.nextLong()));
 
@@ -450,9 +591,64 @@ public final class ControlFlowFlatteningPass implements MethodPass {
         return PassResult.changed(
                 originalBlocks.size(),
                 PreservedAnalyses.none(),
-                "完成控制流平坦化（" + (useSparse ? "sparse-switch" : "packed-switch")
+                "完成控制流平坦化（" + (nestedDispatch ? "双层嵌套 sparse-switch" : (useSparse ? "sparse-switch" : "packed-switch"))
                         + "），重排 " + originalBlocks.size() + " 个基本块"
         );
+    }
+
+    private BasicBlock buildDecoyCaseBlock(
+            MethodIR method,
+            int stateReg,
+            int outerReg,
+            int keyReg,
+            io.github.topdeepsk.dexobfuscator.transform.synth.SyntheticInjector.StateFieldSpec hubField,
+            int curInner,
+            int curOuter,
+            int targetInner,
+            int targetOuter,
+            FieldReference stateField,
+            FieldReference sinkField,
+            PassContext context,
+            DeterministicRandom rng
+    ) {
+        BasicBlock decoyBlock = method.createBasicBlock();
+        int rTmp = method.allocateVirtualRegister(false);
+        decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SGET, stateField, rTmp));
+        decoyBlock.addInstruction(InstructionIR.simple(Opcode.XOR_INT, rTmp, rTmp, stateReg));
+        decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SPUT, sinkField, rTmp));
+        io.github.topdeepsk.dexobfuscator.transform.synth.SyntheticInjector.StateFieldSpec decoySpec =
+                context.getSyntheticInjector().pickRandomStateField(rng);
+        decoyBlock.addInstruction(InstructionIR.constInt(rTmp, decoySpec.pickFakeValue(rng)));
+        decoyBlock.addInstruction(InstructionIR.withReference(Opcode.SPUT, decoySpec.field(), rTmp));
+        emitFullStateTransition(
+                decoyBlock.getInstructions(), stateReg, outerReg, keyReg, hubField,
+                curInner, targetInner, curOuter, targetOuter, true, rng
+        );
+        return decoyBlock;
+    }
+
+    private void emitFullStateTransition(
+            List<InstructionIR> targetInstrs,
+            int stateReg,
+            int outerReg,
+            int keyReg,
+            io.github.topdeepsk.dexobfuscator.transform.synth.SyntheticInjector.StateFieldSpec hubField,
+            int curInner,
+            int targetInner,
+            int curOuter,
+            int targetOuter,
+            boolean dynamicUpdate,
+            DeterministicRandom rng
+    ) {
+        if (outerReg >= 0 && hubField != null) {
+            // 外层状态转移强耦合 StateHub 真值：outerReg = (outerReg ^ StateHub.f) ^ (curOuter ^ targetOuter ^ trueVal)
+            targetInstrs.add(InstructionIR.withReference(Opcode.SGET, hubField.field(), keyReg));
+            targetInstrs.add(InstructionIR.simple(Opcode.XOR_INT, outerReg, outerReg, keyReg));
+            int deltaOuter = curOuter ^ targetOuter ^ hubField.trueValue();
+            targetInstrs.add(InstructionIR.constInt(keyReg, deltaOuter));
+            targetInstrs.add(InstructionIR.simple(Opcode.XOR_INT, outerReg, outerReg, keyReg));
+        }
+        emitStateTransition(targetInstrs, stateReg, keyReg, curInner, targetInner, dynamicUpdate, rng);
     }
 
     private boolean isWideLowState(TypeState st) {

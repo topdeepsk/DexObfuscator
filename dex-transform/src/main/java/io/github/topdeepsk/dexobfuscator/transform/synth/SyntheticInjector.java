@@ -61,6 +61,10 @@ public final class SyntheticInjector {
     private ClassIR trampolineClass;
     private final Map<String, MethodReference> trampolineCache = new LinkedHashMap<>();
     private final Map<String, IndirectCallPlan> gatedTrampolineCache = new LinkedHashMap<>();
+    private final Map<String, IndirectCallPlan> relayTrampolineCache = new LinkedHashMap<>();
+    private final List<ClassIR> callRelayClasses = new ArrayList<>();
+    private int relayMethodCounter = 0;
+    private static final int MAX_METHODS_PER_RELAY_CLASS = 1024;
     private final List<StateFieldSpec> stateFieldSpecs = new ArrayList<>();
     private final Map<Integer, IndirectCallPlan> indirectIntCache = new LinkedHashMap<>();
     private final Map<String, IndirectCallPlan> indirectStringCache = new LinkedHashMap<>();
@@ -957,6 +961,156 @@ public final class SyntheticInjector {
         IndirectCallPlan plan = new IndirectCallPlan(ref, List.copyOf(fields));
         gatedTrampolineCache.put(cacheKey, plan);
         return plan;
+    }
+
+    /**
+     * 生成多层跨类状态门控接力跳板链（depth = 2 或 3）：
+     * 调用点 -> CallRelayA.rl_* -> [CallRelayB.rl_*] -> CallTrampoline.gt_* -> 真实目标方法。
+     * 每一跳位于不同的合成中转类、校验独立的一组 StateHub 字段，并在转发前写入下一跳所需的 StateHub 真值。
+     */
+    public IndirectCallPlan registerMultiLayerTrampoline(
+            MethodReference target,
+            Opcode invokeOpcode,
+            int depth,
+            DeterministicRandom rng
+    ) {
+        int clampedDepth = Math.max(1, Math.min(3, depth));
+        if (clampedDepth == 1) {
+            return registerStateGatedTrampoline(target, invokeOpcode, rng);
+        }
+        String cacheKey = "relay|" + clampedDepth + "|" + invokeOpcode.name + "|" + target.getDefiningClass()
+                + "->" + target.getName() + target.getParameterTypes() + target.getReturnType();
+        IndirectCallPlan cached = relayTrampolineCache.get(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+
+        IndirectCallPlan current = registerStateGatedTrampoline(target, invokeOpcode, rng);
+        FieldReference sinkField = ensureOpaqueSinkField();
+        List<String> paramTypes = new ArrayList<>();
+        for (CharSequence cs : current.method().getParameterTypes()) {
+            paramTypes.add(cs.toString());
+        }
+        String retType = current.method().getReturnType();
+        int insSize = DexTypeUtils.calculateParameterRegisterCount(true, paramTypes);
+        int localRegs = 2;
+        int totalRegs = localRegs + insSize;
+
+        String prevClassType = current.method().getDefiningClass();
+        for (int hop = 1; hop < clampedDepth; hop++) {
+            ClassIR relayCls = pickRelayClass(prevClassType);
+            prevClassType = relayCls.getType();
+            List<StateFieldSpec> gateFields = pickDistinctStateFieldsExcluding(2, current.requiredWrites(), rng);
+            StateFieldSpec fA = gateFields.get(0);
+            StateFieldSpec fB = gateFields.get(1);
+            String relayName = "rl_" + (relayMethodCounter++);
+
+            MethodIR m = new MethodIR(
+                    relayCls.getType(), relayName, paramTypes, List.of(), retType,
+                    AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
+                    Set.of(), null, totalRegs, insSize
+            );
+            BasicBlock bbCheckA = m.createBasicBlock();
+            bbCheckA.setEntry(true);
+            BasicBlock bbCheckB = m.createBasicBlock();
+            BasicBlock bbForward = m.createBasicBlock();
+            BasicBlock bbFake1 = m.createBasicBlock();
+            BasicBlock bbFake2 = m.createBasicBlock();
+
+            bbCheckA.addInstruction(InstructionIR.withReference(Opcode.SGET, fA.field(), 0));
+            bbCheckA.addInstruction(InstructionIR.constInt(1, fA.trueValue()));
+            bbCheckA.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbFake1.getId(), 0, 1));
+
+            bbCheckB.addInstruction(InstructionIR.withReference(Opcode.SGET, fB.field(), 0));
+            bbCheckB.addInstruction(InstructionIR.constInt(1, fB.trueValue()));
+            bbCheckB.addInstruction(InstructionIR.branchIf(Opcode.IF_NE, bbFake2.getId(), 0, 1));
+
+            // 写入下一跳所需的 StateHub 真值后静态转发到下一层跳板
+            for (StateFieldSpec nextSpec : current.requiredWrites()) {
+                bbForward.addInstruction(InstructionIR.constInt(0, nextSpec.trueValue()));
+                bbForward.addInstruction(InstructionIR.withReference(Opcode.SPUT, nextSpec.field(), 0));
+            }
+            boolean needRange = insSize > 5 || totalRegs > 16;
+            InstructionIR call;
+            if (needRange) {
+                call = new InstructionIR(-1, -1, Opcode.INVOKE_STATIC_RANGE);
+                call.setReference(current.method());
+                call.setRange(true);
+                call.setRangeStart(localRegs);
+                call.setRangeCount(insSize);
+            } else {
+                int[] argRegs = new int[insSize];
+                for (int k = 0; k < insSize; k++) {
+                    argRegs[k] = localRegs + k;
+                }
+                call = InstructionIR.withReference(Opcode.INVOKE_STATIC, current.method(), argRegs);
+            }
+            if ("V".equals(retType)) {
+                bbForward.addInstruction(call);
+                bbForward.addInstruction(InstructionIR.simple(Opcode.RETURN_VOID));
+            } else if (DexTypeUtils.isWideType(retType)) {
+                call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_WIDE, 0, -1));
+                bbForward.addInstruction(call);
+                bbForward.addInstruction(InstructionIR.simple(Opcode.RETURN_WIDE, 0));
+            } else if (DexTypeUtils.isReferenceType(retType)) {
+                call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT_OBJECT, 0, -1));
+                bbForward.addInstruction(call);
+                bbForward.addInstruction(InstructionIR.simple(Opcode.RETURN_OBJECT, 0));
+            } else {
+                call.setFusedMoveResult(new FusedInvoke(Opcode.MOVE_RESULT, 0, -1));
+                bbForward.addInstruction(call);
+                bbForward.addInstruction(InstructionIR.simple(Opcode.RETURN, 0));
+            }
+
+            emitTrampolineDecoyReturn(bbFake1, sinkField, fB, retType, rng);
+            emitTrampolineDecoyReturn(bbFake2, sinkField, fA, retType, rng);
+
+            relayCls.getMethods().add(m);
+            MethodReference relayRef = new ImmutableMethodReference(relayCls.getType(), relayName, paramTypes, retType);
+            current = new IndirectCallPlan(relayRef, List.copyOf(gateFields));
+        }
+
+        relayTrampolineCache.put(cacheKey, current);
+        return current;
+    }
+
+    private ClassIR pickRelayClass(String avoidClassType) {
+        // 维持至少 4 个轮转中转类，相邻两跳绝不落在同一类，且每类方法数受 MAX_METHODS_PER_RELAY_CLASS 约束
+        int minPool = 4;
+        while (callRelayClasses.size() < minPool) {
+            String t = SYNTH_PACKAGE + "CallRelay" + callRelayClasses.size() + ";";
+            callRelayClasses.add(findOrCreateSyntheticClass(t, "Ljava/lang/Object;"));
+        }
+        int start = relayMethodCounter % callRelayClasses.size();
+        for (int offset = 0; offset < callRelayClasses.size(); offset++) {
+            ClassIR candidate = callRelayClasses.get((start + offset) % callRelayClasses.size());
+            if (!candidate.getType().equals(avoidClassType)
+                    && candidate.getMethods().size() < MAX_METHODS_PER_RELAY_CLASS) {
+                return candidate;
+            }
+        }
+        String t = SYNTH_PACKAGE + "CallRelay" + callRelayClasses.size() + ";";
+        ClassIR created = findOrCreateSyntheticClass(t, "Ljava/lang/Object;");
+        callRelayClasses.add(created);
+        return created;
+    }
+
+    private List<StateFieldSpec> pickDistinctStateFieldsExcluding(
+            int count,
+            List<StateFieldSpec> excluded,
+            DeterministicRandom rng
+    ) {
+        List<StateFieldSpec> pool = new ArrayList<>(ensureStateHub());
+        pool.removeAll(excluded);
+        if (pool.size() < count) {
+            return pickDistinctStateFields(count, rng);
+        }
+        List<StateFieldSpec> picked = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            int idx = rng.nextInt(pool.size());
+            picked.add(pool.remove(idx));
+        }
+        return picked;
     }
 
     private ClassIR getOrCreateRouterClass(List<ClassIR> pool, String prefix, int methodIndex) {
