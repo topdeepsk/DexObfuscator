@@ -1,6 +1,8 @@
 package io.github.topdeepsk.dexobfuscator.backend.emit;
 
 import com.android.tools.smali.dexlib2.Opcode;
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
+import com.android.tools.smali.dexlib2.iface.reference.TypeReference;
 import io.github.topdeepsk.dexobfuscator.analysis.type.TypeAnalysisResult;
 import io.github.topdeepsk.dexobfuscator.analysis.type.TypeAnalyzer;
 import io.github.topdeepsk.dexobfuscator.analysis.type.TypeEnvironment;
@@ -195,6 +197,8 @@ public final class InstructionLegalizer {
             shiftMap.put(r, r + scratchCount);
         }
         method.applyRegisterRemapping(shiftMap, oldTotal + scratchCount);
+        // 上移后再次原地升级可直接扩容的指令（如 const/4 -> const/16、move -> move/from16、2addr -> 3addr）
+        upgradeDirectOpcodes(method);
 
         // 2. 逐条检查超界指令并插入低位中转（严格保证不破坏 move-exception 首指令与 FusedInvoke）
         for (BasicBlock block : method.getBasicBlocks()) {
@@ -212,14 +216,37 @@ public final class InstructionLegalizer {
                 List<Integer> regs = instr.getRegisters();
 
                 if (cat == InstructionCategory.INVOKE || cat == InstructionCategory.FILLED_NEW_ARRAY) {
-                    // 将非 range 越界实参顺序搬入低位 [0..n-1]
-                    for (int i = 0; i < regs.size(); i++) {
+                    // 按方法签名/数组元素类型精确区分 32位基本类型 / 64位宽类型 / 引用类型，将实参搬入低位 [0..n-1]
+                    List<SlotKind> slotKinds = resolveInvokeOrArraySlotKinds(instr, preEnv, scratchCount);
+                    int i = 0;
+                    while (i < regs.size()) {
+                        SlotKind kind = i < slotKinds.size() ? slotKinds.get(i) : SlotKind.PRIM32;
                         int origShifted = regs.get(i);
-                        Opcode mv = selectMove16ForOperand(preEnv, origShifted - scratchCount, false, false);
-                        rewritten.add(InstructionIR.simple(mv, i, origShifted));
-                        regs.set(i, i);
+                        if (kind == SlotKind.WIDE && i + 1 < regs.size()) {
+                            rewritten.add(InstructionIR.simple(Opcode.MOVE_WIDE_16, i, origShifted));
+                            regs.set(i, i);
+                            regs.set(i + 1, i + 1);
+                            i += 2;
+                        } else {
+                            Opcode mv = (kind == SlotKind.OBJECT) ? Opcode.MOVE_OBJECT_16 : Opcode.MOVE_16;
+                            rewritten.add(InstructionIR.simple(mv, i, origShifted));
+                            regs.set(i, i);
+                            i += 1;
+                        }
+                    }
+                    int fusedWriteBackReg = -1;
+                    Opcode fusedWriteBackMove = null;
+                    if (instr.hasFusedMoveResult() && instr.getFusedMoveResult().getResultRegister() > 255) {
+                        fusedWriteBackReg = instr.getFusedMoveResult().getResultRegister();
+                        Opcode mrOp = instr.getFusedMoveResult().getMoveResultOpcode();
+                        fusedWriteBackMove = mrOp == Opcode.MOVE_RESULT_WIDE ? Opcode.MOVE_WIDE_16
+                                : (mrOp == Opcode.MOVE_RESULT_OBJECT ? Opcode.MOVE_OBJECT_16 : Opcode.MOVE_16);
+                        instr.getFusedMoveResult().setResultRegister(0);
                     }
                     rewritten.add(instr);
+                    if (fusedWriteBackReg >= 0) {
+                        rewritten.add(InstructionIR.simple(fusedWriteBackMove, fusedWriteBackReg, 0));
+                    }
                     continue;
                 }
 
@@ -250,7 +277,7 @@ public final class InstructionLegalizer {
                                 || (opIdx == 2 && info.isRegisterCWide());
                         boolean isRead = (opIdx > 0) || info.readsRegisterA();
                         boolean isWrite = (opIdx == 0) && info.setsRegisterA();
-                        boolean isObj = isObjectOperand(instr.getOpcode(), opIdx, preEnv, reg - scratchCount);
+                        boolean isObj = isObjectOperand(instr.getOpcode(), opIdx, isRead, preEnv, reg - scratchCount);
 
                         int slot = cursor;
                         cursor += wide ? 2 : 1;
@@ -355,37 +382,116 @@ public final class InstructionLegalizer {
         return max + 1;
     }
 
-    private static boolean isObjectOperand(Opcode op, int opIdx, TypeEnvironment preEnv, int origReg) {
+    private enum SlotKind {
+        PRIM32,
+        WIDE,
+        OBJECT
+    }
+
+    private static List<SlotKind> resolveInvokeOrArraySlotKinds(
+            InstructionIR instr, TypeEnvironment preEnv, int scratchCount) {
+        List<Integer> regs = instr.getRegisters();
+        List<SlotKind> kinds = new ArrayList<>(regs.size());
+        Opcode op = instr.getOpcode();
+
+        if (instr.getOpcodeInfo().getCategory() == InstructionCategory.FILLED_NEW_ARRAY) {
+            boolean elemIsObj = false;
+            if (instr.getReference() instanceof TypeReference tr) {
+                String desc = tr.getType();
+                elemIsObj = desc.startsWith("[L") || desc.startsWith("[[");
+            }
+            for (int i = 0; i < regs.size(); i++) {
+                kinds.add(elemIsObj ? SlotKind.OBJECT : SlotKind.PRIM32);
+            }
+            return kinds;
+        }
+
+        if (instr.getReference() instanceof MethodReference mr) {
+            if (op != Opcode.INVOKE_STATIC && op != Opcode.INVOKE_CUSTOM) {
+                kinds.add(SlotKind.OBJECT); // this 指针
+            }
+            for (CharSequence p : mr.getParameterTypes()) {
+                String desc = p.toString();
+                if ("J".equals(desc) || "D".equals(desc)) {
+                    kinds.add(SlotKind.WIDE);
+                    kinds.add(SlotKind.WIDE);
+                } else if (desc.startsWith("L") || desc.startsWith("[")) {
+                    kinds.add(SlotKind.OBJECT);
+                } else {
+                    kinds.add(SlotKind.PRIM32);
+                }
+            }
+            if (kinds.size() == regs.size()) {
+                return kinds;
+            }
+            kinds.clear();
+        }
+
+        // 兜底：当无法从方法引用解析时，根据 preEnv 类型状态判断
+        int i = 0;
+        while (i < regs.size()) {
+            int origReg = regs.get(i) - scratchCount;
+            TypeState st = (preEnv != null && origReg >= 0 && origReg < preEnv.size()) ? preEnv.get(origReg) : null;
+            if (st != null && st.isWideLow() && i + 1 < regs.size()) {
+                kinds.add(SlotKind.WIDE);
+                kinds.add(SlotKind.WIDE);
+                i += 2;
+            } else if (st != null && (st.getKind() == TypeState.Kind.REFERENCE
+                    || st.getKind() == TypeState.Kind.NULL || st.isUninitialized())) {
+                kinds.add(SlotKind.OBJECT);
+                i += 1;
+            } else {
+                kinds.add(SlotKind.PRIM32);
+                i += 1;
+            }
+        }
+        return kinds;
+    }
+
+    private static boolean isObjectOperand(
+            Opcode op, int opIdx, boolean isRead, TypeEnvironment preEnv, int origReg) {
         String n = op.name;
-        if (n.contains("-object") || op == Opcode.CHECK_CAST || op == Opcode.THROW
-                || op == Opcode.MONITOR_ENTER || op == Opcode.MONITOR_EXIT
-                || op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO
-                || op == Opcode.CONST_CLASS || op == Opcode.NEW_INSTANCE || op == Opcode.NEW_ARRAY
+        // 1. 仅写入目标（opIdx == 0 && !isRead）：绝不查阅 preEnv（那是覆写前的旧类型），严格按指令语义判定
+        if (opIdx == 0 && !isRead) {
+            return op == Opcode.MOVE_OBJECT || op == Opcode.MOVE_OBJECT_FROM16 || op == Opcode.MOVE_OBJECT_16
+                    || op == Opcode.MOVE_RESULT_OBJECT || op == Opcode.MOVE_EXCEPTION
+                    || op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO || op == Opcode.CONST_CLASS
+                    || op == Opcode.NEW_INSTANCE || op == Opcode.NEW_ARRAY
+                    || op == Opcode.AGET_OBJECT || op == Opcode.IGET_OBJECT || op == Opcode.SGET_OBJECT;
+        }
+
+        // 2. 精确按操作数位置判定引用操作数（避免将 new-array 长度、aget/aput 下标误判为引用）
+        if (op == Opcode.AGET_OBJECT || op == Opcode.APUT_OBJECT) {
+            return opIdx == 0 || opIdx == 1; // opIdx == 2 为数组 int 下标
+        }
+        if (op == Opcode.IGET_OBJECT || op == Opcode.IPUT_OBJECT) {
+            return opIdx == 0 || opIdx == 1;
+        }
+        if (op == Opcode.SGET_OBJECT || op == Opcode.SPUT_OBJECT
+                || op == Opcode.RETURN_OBJECT || op == Opcode.CHECK_CAST
+                || op == Opcode.THROW || op == Opcode.MONITOR_ENTER || op == Opcode.MONITOR_EXIT
                 || op == Opcode.FILL_ARRAY_DATA) {
+            return opIdx == 0;
+        }
+        if (op == Opcode.MOVE_OBJECT || op == Opcode.MOVE_OBJECT_FROM16 || op == Opcode.MOVE_OBJECT_16) {
             return true;
+        }
+        if (op == Opcode.NEW_ARRAY) {
+            return opIdx == 0; // opIdx == 1 为数组 int 长度
         }
         if (opIdx == 1 && (n.startsWith("iget") || n.startsWith("iput") || n.startsWith("aget")
                 || n.startsWith("aput") || op == Opcode.ARRAY_LENGTH || op == Opcode.INSTANCE_OF)) {
             return true;
         }
-        if (preEnv != null && origReg >= 0 && origReg < preEnv.size()) {
-            TypeState st = preEnv.get(origReg);
-            return st.getKind() == TypeState.Kind.REFERENCE || st.getKind() == TypeState.Kind.NULL
-                    || st.isUninitialized();
-        }
-        return false;
-    }
-
-    private static Opcode selectMove16ForOperand(TypeEnvironment preEnv, int origReg, boolean forceWide, boolean forceObj) {
-        if (forceWide) return Opcode.MOVE_WIDE_16;
-        if (forceObj) return Opcode.MOVE_OBJECT_16;
-        if (preEnv != null && origReg >= 0 && origReg < preEnv.size()) {
-            TypeState st = preEnv.get(origReg);
-            if (st.getKind() == TypeState.Kind.REFERENCE || st.getKind() == TypeState.Kind.NULL || st.isUninitialized()) {
-                return Opcode.MOVE_OBJECT_16;
+        // 3. 多态比较指令（if-eq / if-ne / if-eqz / if-nez）：依据 preEnv 判定是否为引用
+        if (op == Opcode.IF_EQ || op == Opcode.IF_NE || op == Opcode.IF_EQZ || op == Opcode.IF_NEZ) {
+            if (preEnv != null && origReg >= 0 && origReg < preEnv.size()) {
+                TypeState st = preEnv.get(origReg);
+                return st.getKind() == TypeState.Kind.REFERENCE || st.getKind() == TypeState.Kind.NULL
+                        || st.isUninitialized();
             }
         }
-        return Opcode.MOVE_16;
+        return false;
     }
 
     private static boolean isContiguousAscending(List<Integer> regs) {

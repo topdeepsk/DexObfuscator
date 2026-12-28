@@ -68,6 +68,15 @@ public final class DataFlowObfuscationPass implements MethodPass {
         TypeAnalysisResult freshTypes = transformed > 0
                 ? context.getAnalysisManager().getTypeAnalyzer().analyzeOnIR(methodIR)
                 : typeRes;
+        DefUseAnalysis freshDefUse = transformed > 0
+                ? DefUseAnalysis.build(methodIR)
+                : defUse;
+        java.util.Map<Long, ReachingDefinitions.DefinitionSite> defIndex = new java.util.HashMap<>();
+        for (ReachingDefinitions.DefinitionSite d : freshDefUse.getReachingDefinitions().getDefinitions()) {
+            if (d.blockId() >= 0) {
+                defIndex.put((((long) d.blockId()) << 32) | (d.instructionIndex() & 0xFFFFFFFFL), d);
+            }
+        }
 
         for (BasicBlock block : methodIR.getBasicBlocks()) {
             List<InstructionIR> instrs = block.getInstructions();
@@ -100,10 +109,11 @@ public final class DataFlowObfuscationPass implements MethodPass {
                     continue;
                 }
 
-                // (b) 32 位非零纯整型常量拆分（严格避开 ZERO/NULL 歧义常量）
+                // (b) 32 位非零纯整型常量拆分（严格避开 ZERO/NULL 与浮点常量，仅当所有使用点均明确消费 32 位整型时拆分）
                 if ((op == Opcode.CONST_4 || op == Opcode.CONST_16 || op == Opcode.CONST)
                         && instr.getNarrowLiteral() != 0
                         && freshTypes.isStrictlyIntAfter(block.getId(), i, instr.getRegisters().get(0))
+                        && isAllUsesStrictlyInt32(methodIR, freshDefUse, defIndex, block.getId(), i, instr.getRegisters().get(0))
                         && rng.chance(cfg.getProbability())) {
                     int dst = instr.getRegisters().get(0);
                     int val = instr.getNarrowLiteral();
@@ -128,9 +138,10 @@ public final class DataFlowObfuscationPass implements MethodPass {
                     continue;
                 }
 
-                // (c) 64 位长整型常量拆分
+                // (c) 64 位长整型常量拆分（严格避开 double 常量，仅当所有使用点均明确消费 64 位 long 时拆分）
                 if ((op == Opcode.CONST_WIDE_16 || op == Opcode.CONST_WIDE_32 || op == Opcode.CONST_WIDE)
                         && instr.getWideLiteral() != 0L
+                        && isAllUsesStrictlyLong64(methodIR, freshDefUse, defIndex, block.getId(), i, instr.getRegisters().get(0))
                         && rng.chance(cfg.getProbability())) {
                     int dst = instr.getRegisters().get(0);
                     long val = instr.getWideLiteral();
@@ -202,7 +213,8 @@ public final class DataFlowObfuscationPass implements MethodPass {
             InstructionIR useInstr = block.getInstructions().get(use.instructionIndex());
             if (defInstr.hasFusedMoveResult() || useInstr.isRange()
                     || defInstr.getOpcodeInfo().getCategory() == InstructionCategory.INVOKE
-                    || useInstr.getOpcode() == Opcode.MOVE_EXCEPTION) {
+                    || useInstr.getOpcode() == Opcode.MOVE_EXCEPTION
+                    || !isStrictlyInt32Use(useInstr, def.register(), methodIR)) {
                 continue;
             }
             if (!rng.chance(cfg.getProbability() * 0.5)) {
@@ -222,5 +234,137 @@ public final class DataFlowObfuscationPass implements MethodPass {
             break; // 每方法一次保守施加，防止后续下标漂移
         }
         return count;
+    }
+
+    private boolean isAllUsesStrictlyInt32(
+            MethodIR methodIR,
+            DefUseAnalysis defUse,
+            java.util.Map<Long, ReachingDefinitions.DefinitionSite> defIndex,
+            int blockId,
+            int instrIdx,
+            int reg) {
+        ReachingDefinitions.DefinitionSite def = defIndex.get((((long) blockId) << 32) | (instrIdx & 0xFFFFFFFFL));
+        if (def == null || def.register() != reg) {
+            return false;
+        }
+        Set<DefUseAnalysis.UseSite> uses = defUse.getUses(def);
+        if (uses.isEmpty()) {
+            return false;
+        }
+        for (DefUseAnalysis.UseSite use : uses) {
+            BasicBlock b = methodIR.getBlockById(use.blockId());
+            if (b == null || use.instructionIndex() >= b.getInstructions().size()) {
+                return false;
+            }
+            InstructionIR useInstr = b.getInstructions().get(use.instructionIndex());
+            if (!isStrictlyInt32Use(useInstr, reg, methodIR)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isAllUsesStrictlyLong64(
+            MethodIR methodIR,
+            DefUseAnalysis defUse,
+            java.util.Map<Long, ReachingDefinitions.DefinitionSite> defIndex,
+            int blockId,
+            int instrIdx,
+            int reg) {
+        ReachingDefinitions.DefinitionSite def = defIndex.get((((long) blockId) << 32) | (instrIdx & 0xFFFFFFFFL));
+        if (def == null || def.register() != reg) {
+            return false;
+        }
+        Set<DefUseAnalysis.UseSite> uses = defUse.getUses(def);
+        if (uses.isEmpty()) {
+            return false;
+        }
+        for (DefUseAnalysis.UseSite use : uses) {
+            BasicBlock b = methodIR.getBlockById(use.blockId());
+            if (b == null || use.instructionIndex() >= b.getInstructions().size()) {
+                return false;
+            }
+            InstructionIR useInstr = b.getInstructions().get(use.instructionIndex());
+            if (!isStrictlyLong64Use(useInstr, reg, methodIR)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isStrictlyInt32Use(InstructionIR instr, int reg, MethodIR methodIR) {
+        Opcode op = instr.getOpcode();
+        String n = op.name;
+        if (n.contains("-int") || n.startsWith("int-to-") || op == Opcode.PACKED_SWITCH || op == Opcode.SPARSE_SWITCH) {
+            return true;
+        }
+        if (op == Opcode.IF_LT || op == Opcode.IF_GE || op == Opcode.IF_GT || op == Opcode.IF_LE
+                || op == Opcode.IF_LTZ || op == Opcode.IF_GEZ || op == Opcode.IF_GTZ || op == Opcode.IF_LEZ) {
+            return true;
+        }
+        if (op == Opcode.NEW_ARRAY && instr.getRegisters().size() >= 2 && instr.getRegisters().get(1) == reg) {
+            return true;
+        }
+        if ((n.startsWith("aget") || n.startsWith("aput"))
+                && instr.getRegisters().size() >= 3 && instr.getRegisters().get(2) == reg) {
+            return true;
+        }
+        if (op == Opcode.RETURN) {
+            String ret = methodIR.getReturnType();
+            return "I".equals(ret) || "Z".equals(ret) || "B".equals(ret) || "S".equals(ret) || "C".equals(ret);
+        }
+        if (instr.getOpcodeInfo().getCategory() == InstructionCategory.INVOKE
+                && instr.getReference() instanceof MethodReference mr && !instr.isRange()) {
+            List<Integer> regs = instr.getRegisters();
+            int slot = (op == Opcode.INVOKE_STATIC || op == Opcode.INVOKE_CUSTOM) ? 0 : 1;
+            if (slot == 1 && !regs.isEmpty() && regs.get(0) == reg) {
+                return false; // 不可作 receiver
+            }
+            boolean matched = false;
+            for (CharSequence p : mr.getParameterTypes()) {
+                String desc = p.toString();
+                boolean wide = "J".equals(desc) || "D".equals(desc);
+                if (slot < regs.size() && regs.get(slot) == reg) {
+                    if (!("I".equals(desc) || "Z".equals(desc) || "B".equals(desc)
+                            || "S".equals(desc) || "C".equals(desc))) {
+                        return false;
+                    }
+                    matched = true;
+                }
+                slot += wide ? 2 : 1;
+            }
+            return matched;
+        }
+        return false;
+    }
+
+    private boolean isStrictlyLong64Use(InstructionIR instr, int reg, MethodIR methodIR) {
+        Opcode op = instr.getOpcode();
+        String n = op.name;
+        if (n.contains("-long") || n.startsWith("long-to-") || op == Opcode.CMP_LONG) {
+            return true;
+        }
+        if (op == Opcode.RETURN_WIDE) {
+            return "J".equals(methodIR.getReturnType());
+        }
+        if (instr.getOpcodeInfo().getCategory() == InstructionCategory.INVOKE
+                && instr.getReference() instanceof MethodReference mr && !instr.isRange()) {
+            List<Integer> regs = instr.getRegisters();
+            int slot = (op == Opcode.INVOKE_STATIC || op == Opcode.INVOKE_CUSTOM) ? 0 : 1;
+            boolean matched = false;
+            for (CharSequence p : mr.getParameterTypes()) {
+                String desc = p.toString();
+                boolean wide = "J".equals(desc) || "D".equals(desc);
+                if (slot < regs.size() && regs.get(slot) == reg) {
+                    if (!"J".equals(desc)) {
+                        return false;
+                    }
+                    matched = true;
+                }
+                slot += wide ? 2 : 1;
+            }
+            return matched;
+        }
+        return false;
     }
 }

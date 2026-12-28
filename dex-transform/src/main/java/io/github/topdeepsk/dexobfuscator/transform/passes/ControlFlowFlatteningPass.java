@@ -124,59 +124,114 @@ public final class ControlFlowFlatteningPass implements MethodPass {
             blockToState.put(originalBlocks.get(i).getId(), stateVal);
         }
 
+        // 5. 严格验证 ART 分发器类型汇合安全性：
+        // (a) 若任意指令（含 FusedInvoke）覆写了参数寄存器，放弃平坦化（防止入口参数类型与覆写后类型在分发器合流成 Object/Conflict）
+        for (BasicBlock b : originalBlocks) {
+            for (InstructionIR ins : b.getInstructions()) {
+                if (ins.getOpcodeInfo().setsRegisterA() && !ins.getRegisters().isEmpty()) {
+                    int dst = ins.getRegisters().get(0);
+                    if (method.isParameterRegister(dst)
+                            || (ins.getOpcodeInfo().isRegisterAWide() && method.isParameterRegister(dst + 1))) {
+                        return PassResult.unchanged();
+                    }
+                }
+                if (ins.hasFusedMoveResult()) {
+                    int mr = ins.getFusedMoveResult().getResultRegister();
+                    if (method.isParameterRegister(mr)
+                            || (ins.getFusedMoveResult().getMoveResultOpcode() == Opcode.MOVE_RESULT_WIDE
+                            && method.isParameterRegister(mr + 1))) {
+                        return PassResult.unchanged();
+                    }
+                }
+            }
+        }
+
+        // (b) 收集所有在任意平坦化块入口活跃的非参数局部寄存器，并检查跨分发器类型一致性
+        Map<Integer, TypeState> regsNeedingInit = new LinkedHashMap<>();
+        for (BasicBlock b : originalBlocks) {
+            BitSet liveIn = liveness.getBlockLiveIn(b.getId());
+            TypeEnvironment blockInEnv = typeRes.getBlockIn(b.getId());
+            TypeEnvironment blockOutEnv = typeRes.getBlockOut(b.getId());
+            if (liveIn == null || blockInEnv == null) {
+                continue;
+            }
+            // 任何块入口或出口携带未初始化对象引用（new-instance 未 <init>）时绝不平坦化
+            for (int r = 0; r < blockInEnv.size(); r++) {
+                TypeState s = blockInEnv.get(r);
+                if (s != null && s.isUninitialized()) {
+                    return PassResult.unchanged();
+                }
+            }
+            if (blockOutEnv != null) {
+                for (int r = 0; r < blockOutEnv.size(); r++) {
+                    TypeState s = blockOutEnv.get(r);
+                    if (s != null && s.isUninitialized()) {
+                        return PassResult.unchanged();
+                    }
+                }
+            }
+            for (int r = liveIn.nextSetBit(0); r >= 0; r = liveIn.nextSetBit(r + 1)) {
+                if (method.isParameterRegister(r)) {
+                    continue; // 参数寄存器已在方法入口初始化且前文已确认绝不被覆写
+                }
+                TypeState st = blockInEnv.get(r);
+                if (st == null || st.getKind() == TypeState.Kind.UNKNOWN || st.getKind() == TypeState.Kind.CONFLICT) {
+                    return PassResult.unchanged(); // 活跃寄存器类型不明确，放弃平坦化以防 ART 报错
+                }
+                if (st.getKind() == TypeState.Kind.LONG_HI || st.getKind() == TypeState.Kind.DOUBLE_HI) {
+                    continue;
+                }
+                TypeState existing = regsNeedingInit.get(r);
+                if (existing == null) {
+                    regsNeedingInit.put(r, st);
+                } else {
+                    TypeState merged = mergeStrictForDispatcher(existing, st);
+                    if (merged == null) {
+                        return PassResult.unchanged();
+                    }
+                    regsNeedingInit.put(r, merged);
+                }
+            }
+        }
+
+        // (c) 关键 ART 校验规则：每个会跳回 dispatcher 的原始块出口（blockOut）都会与 dispatcher 合流，
+        //     即使某局部寄存器在该块出口已死，若该块曾将其覆写为不兼容类型（如 int 污染 Reference，或不同具体类合流成 Object），
+        //     ART 静态验证器仍会将其合流进 dispatcher 并污染后续块的寄存器类型！必须逐块校验 blockOut 兼容性。
+        for (BasicBlock b : originalBlocks) {
+            if (!transitionsToDispatcher(b, fallThroughMap, blockToState)) {
+                continue;
+            }
+            TypeEnvironment outEnv = typeRes.getBlockOut(b.getId());
+            if (outEnv == null) {
+                continue;
+            }
+            for (Map.Entry<Integer, TypeState> entry : regsNeedingInit.entrySet()) {
+                int r = entry.getKey();
+                TypeState required = entry.getValue();
+                if (r >= outEnv.size()) {
+                    continue;
+                }
+                TypeState outSt = outEnv.get(r);
+                if (outSt == null || outSt.getKind() == TypeState.Kind.UNKNOWN
+                        || outSt.getKind() == TypeState.Kind.ZERO
+                        || outSt.getKind() == TypeState.Kind.NULL) {
+                    continue;
+                }
+                if (mergeStrictForDispatcher(required, outSt) == null) {
+                    return PassResult.unchanged();
+                }
+            }
+        }
+
+        // 4. 所有安全校验均通过后，再分配状态寄存器与创建序言/分发器/兜底块
         int stateReg = method.allocateVirtualRegister(false);
 
-        // 4. 创建新的序言块（Prologue）与主分发器块（Dispatcher）及兜底返回块（不可达但防止 verifier 报越界）
         BasicBlock prologue = method.createBasicBlock();
         prologue.setEntry(true);
         entryBlock.setEntry(false);
 
         BasicBlock dispatcher = method.createBasicBlock();
         BasicBlock fallback = method.createBasicBlock();
-
-        // 5. 在进入主分发器前，对所有在任意平坦化块入口活跃的非参数局部寄存器插入符合 Dalvik 类型的安全默认初始化值
-        Map<Integer, TypeState> regsNeedingInit = new LinkedHashMap<>();
-        for (BasicBlock b : originalBlocks) {
-            BitSet liveIn = liveness.getBlockLiveIn(b.getId());
-            TypeEnvironment blockInEnv = typeRes.getBlockIn(b.getId());
-            if (liveIn == null || blockInEnv == null) {
-                continue;
-            }
-            for (int r = liveIn.nextSetBit(0); r >= 0; r = liveIn.nextSetBit(r + 1)) {
-                if (method.isParameterRegister(r)) {
-                    continue; // 参数寄存器已在方法入口初始化
-                }
-                TypeState st = blockInEnv.get(r);
-                if (st == null || st.getKind() == TypeState.Kind.UNKNOWN || st.getKind() == TypeState.Kind.CONFLICT
-                        || st.getKind() == TypeState.Kind.LONG_HI || st.getKind() == TypeState.Kind.DOUBLE_HI) {
-                    continue;
-                }
-                if (st.getKind() == TypeState.Kind.UNINITIALIZED_REFERENCE
-                        || st.getKind() == TypeState.Kind.UNINITIALIZED_THIS) {
-                    return PassResult.unchanged(); // 安全起见放弃含未初始化对象的块
-                }
-                regsNeedingInit.putIfAbsent(r, st);
-            }
-        }
-
-        // 检查同一寄存器在不同块入口是否出现不兼容宽/窄类型（若出现则安全放弃，避免破坏类型合流）
-        for (BasicBlock b : originalBlocks) {
-            BitSet liveIn = liveness.getBlockLiveIn(b.getId());
-            TypeEnvironment blockInEnv = typeRes.getBlockIn(b.getId());
-            if (liveIn == null || blockInEnv == null) {
-                continue;
-            }
-            for (int r = liveIn.nextSetBit(0); r >= 0; r = liveIn.nextSetBit(r + 1)) {
-                if (method.isParameterRegister(r)) {
-                    continue;
-                }
-                TypeState existing = regsNeedingInit.get(r);
-                TypeState cur = blockInEnv.get(r);
-                if (existing != null && cur != null && isWideLowState(existing) != isWideLowState(cur)) {
-                    return PassResult.unchanged();
-                }
-            }
-        }
 
         for (Map.Entry<Integer, TypeState> entry : regsNeedingInit.entrySet()) {
             int reg = entry.getKey();
@@ -300,5 +355,52 @@ public final class ControlFlowFlatteningPass implements MethodPass {
 
     private boolean isWideLowState(TypeState st) {
         return st.getKind() == TypeState.Kind.LONG || st.getKind() == TypeState.Kind.DOUBLE;
+    }
+
+    private boolean transitionsToDispatcher(
+            BasicBlock b, Map<Integer, Integer> fallThroughMap, Map<Integer, Integer> blockToState) {
+        List<InstructionIR> instrs = b.getInstructions();
+        if (instrs.isEmpty()) {
+            Integer ft = fallThroughMap.get(b.getId());
+            return ft != null && blockToState.containsKey(ft);
+        }
+        InstructionIR last = instrs.get(instrs.size() - 1);
+        Opcode lastOp = last.getOpcode();
+        if (lastOp == Opcode.GOTO || lastOp == Opcode.GOTO_16 || lastOp == Opcode.GOTO_32) {
+            return blockToState.containsKey(last.getBranchTargetBlockId());
+        }
+        if (last.getOpcodeInfo().getCategory() == InstructionCategory.CONDITIONAL_BRANCH) {
+            Integer ft = fallThroughMap.get(b.getId());
+            return blockToState.containsKey(last.getBranchTargetBlockId())
+                    || (ft != null && blockToState.containsKey(ft));
+        }
+        if (!last.getOpcodeInfo().getEffect().isTerminator()) {
+            Integer ft = fallThroughMap.get(b.getId());
+            return ft != null && blockToState.containsKey(ft);
+        }
+        return false;
+    }
+
+    private TypeState mergeStrictForDispatcher(TypeState a, TypeState b) {
+        if (a.getKind() == TypeState.Kind.ZERO || a.getKind() == TypeState.Kind.NULL) {
+            return (b.getKind() == TypeState.Kind.LONG || b.getKind() == TypeState.Kind.DOUBLE) ? null : b;
+        }
+        if (b.getKind() == TypeState.Kind.ZERO || b.getKind() == TypeState.Kind.NULL) {
+            return (a.getKind() == TypeState.Kind.LONG || a.getKind() == TypeState.Kind.DOUBLE) ? null : a;
+        }
+        if (a.isStrictlyPrimitiveInt() && b.isStrictlyPrimitiveInt()) {
+            return TypeState.INT;
+        }
+        if (a.getKind() != b.getKind()) {
+            return null;
+        }
+        if (a.getKind() == TypeState.Kind.REFERENCE) {
+            String da = a.getReferenceDescriptor();
+            String db = b.getReferenceDescriptor();
+            if (da == null || !da.equals(db)) {
+                return null;
+            }
+        }
+        return a;
     }
 }

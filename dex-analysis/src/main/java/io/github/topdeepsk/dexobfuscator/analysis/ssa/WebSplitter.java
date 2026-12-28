@@ -73,6 +73,13 @@ public final class WebSplitter {
                 continue;
             }
 
+            // 建立 (blockId, instructionIndex) -> DefinitionSite 映射，确保同时读写同一寄存器的指令
+            // （如 check-cast、2addr 指令）其读端与写端强绑定在同一 Web 中，绝不被拆成两个不同寄存器
+            Map<Long, ReachingDefinitions.DefinitionSite> defAtSite = new LinkedHashMap<>();
+            for (ReachingDefinitions.DefinitionSite d : regDefs) {
+                defAtSite.put((((long) d.blockId()) << 32) | (d.instructionIndex() & 0xFFFFFFFFL), d);
+            }
+
             // 在二部图（Def <-> Use）中求连通分量（Web）
             Set<ReachingDefinitions.DefinitionSite> visitedDefs = new LinkedHashSet<>();
             List<Web> webs = new ArrayList<>();
@@ -90,6 +97,20 @@ public final class WebSplitter {
 
                 while (!queue.isEmpty()) {
                     ReachingDefinitions.DefinitionSite curDef = queue.poll();
+                    // 若 curDef 所在指令同时也读取了 reg（如 check-cast / 2addr），将其自身 UseSite 及上游 Def 并入同一 Web
+                    DefUseAnalysis.UseSite selfUse = new DefUseAnalysis.UseSite(
+                            curDef.blockId(), curDef.instructionIndex(), reg
+                    );
+                    Set<ReachingDefinitions.DefinitionSite> selfUpstream = defUse.getDefinitionsForUse(selfUse);
+                    if (!selfUpstream.isEmpty() && webUses.add(selfUse)) {
+                        for (ReachingDefinitions.DefinitionSite upDef : selfUpstream) {
+                            if (upDef.register() == reg && visitedDefs.add(upDef)) {
+                                webDefs.add(upDef);
+                                queue.add(upDef);
+                            }
+                        }
+                    }
+
                     for (DefUseAnalysis.UseSite use : defUse.getUses(curDef)) {
                         if (webUses.add(use)) {
                             for (ReachingDefinitions.DefinitionSite otherDef : defUse.getDefinitionsForUse(use)) {
@@ -97,6 +118,13 @@ public final class WebSplitter {
                                     webDefs.add(otherDef);
                                     queue.add(otherDef);
                                 }
+                            }
+                            // 若 use 所在指令同时也定义了 reg（如 check-cast / 2addr），将该 Def 一并拉入同一 Web
+                            long siteKey = (((long) use.blockId()) << 32) | (use.instructionIndex() & 0xFFFFFFFFL);
+                            ReachingDefinitions.DefinitionSite sameInstrDef = defAtSite.get(siteKey);
+                            if (sameInstrDef != null && visitedDefs.add(sameInstrDef)) {
+                                webDefs.add(sameInstrDef);
+                                queue.add(sameInstrDef);
                             }
                         }
                     }
